@@ -5,8 +5,9 @@ build-type: Simple
 
 library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated
+  other-modules: ConventDB.FS.Linux.Native
   hs-source-dirs: src
-  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers
+  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix
   default-language: Haskell2010
   ghc-options: -Wall
   c-sources: cbits/fs.c

@@ -1,43 +1,41 @@
-{-# LANGUAGE ForeignFunctionInterface #-}
 module ConventDB.FS.Linux (LinuxFile, newLinuxFS) where
 
-import Prelude hiding (readFile)
 import ConventDB.FS
-import Control.Exception (mask_, throwIO, try, IOException, displayException)
+import qualified ConventDB.FS.Linux.Native as Native
+import Control.Exception (IOException, bracket, catch, displayException, mask_, onException, throwIO)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
-import Foreign
-import Foreign.C
+import Data.Int (Int64)
+import Data.Word (Word64)
+import Foreign (allocaBytes, castPtr, plusPtr)
+import Foreign.C.Error
+import GHC.IO.Exception (IOException(..))
 import qualified System.Directory as D
 import qualified System.FilePath as FP
+import System.IO.Error (isDoesNotExistError)
+import qualified System.Posix.Directory as Dir
+import qualified System.Posix.Files as Files
+import qualified System.Posix.IO as IO
+import System.Posix.Types (Fd)
+import qualified System.Posix.Unistd as Unix
 
-foreign import ccall safe "cv_open" c_open :: CString -> CInt -> IO CInt
-foreign import ccall safe "cv_close" c_close :: CInt -> IO CInt
-foreign import ccall safe "cv_lock" c_lock :: CInt -> IO CInt
-foreign import ccall safe "cv_read" c_read :: CInt -> Ptr a -> CSize -> Int64 -> IO Int64
-foreign import ccall safe "cv_write" c_write :: CInt -> Ptr a -> CSize -> Int64 -> IO Int64
-foreign import ccall safe "cv_size" c_size :: CInt -> Ptr Int64 -> IO CInt
-foreign import ccall safe "cv_truncate" c_truncate :: CInt -> Int64 -> IO CInt
-foreign import ccall safe "cv_sync" c_sync :: CInt -> IO CInt
-foreign import ccall safe "cv_parent_sync" c_parent_sync :: CString -> IO CInt
-foreign import ccall safe "cv_rename" c_rename :: CString -> CString -> CInt -> IO CInt
-foreign import ccall safe "cv_remove" c_remove :: CString -> CInt -> IO CInt
-foreign import ccall safe "cv_mkdir" c_mkdir :: CString -> IO CInt
-foreign import ccall unsafe "cv_err_kind" c_err_kind :: CInt -> IO CInt
+data LinuxFile = LinuxFile Fd Path
 
-data LinuxFile = LinuxFile CInt Path
-
-failure :: String -> Path -> CInt -> IO a
-failure op p code = do
-  k <- c_err_kind (negate code)
-  let category = case k of
-        1 -> NotFound; 2 -> AlreadyExists; 3 -> PermissionDenied
-        4 -> StorageExhausted; 5 -> InvalidArgument; 6 -> UnsupportedOperation
-        7 -> LockUnavailable; _ -> OtherIOError
-  throwIO (FSException op (Just p) category ("errno " ++ show (negate code)))
-
-check :: String -> Path -> CInt -> IO ()
-check op p n = when (n < 0) (failure op p n)
+-- All backends expose the same error categories. Inspect errno rather than
+-- reducing all Unix exceptions to their broad IOErrorType.
+translate :: String -> Path -> IO a -> IO a
+translate op p action = action `catch` \e -> do
+  let errno = Errno <$> ioe_errno (e :: IOException)
+      category
+        | errno == Just eNOENT = NotFound
+        | errno == Just eEXIST = AlreadyExists
+        | errno == Just eACCES || errno == Just ePERM = PermissionDenied
+        | errno == Just eNOSPC || errno == Just eDQUOT = StorageExhausted
+        | errno == Just eINVAL || errno == Just eNAMETOOLONG = InvalidArgument
+        | errno == Just eNOSYS || errno == Just eOPNOTSUPP = UnsupportedOperation
+        | op == "lockExclusive" && errno == Just eAGAIN = LockUnavailable
+        | otherwise = OtherIOError
+  throwIO (FSException op (Just p) category (displayException e))
 
 invalid :: String -> Path -> String -> IO a
 invalid op p msg = throwIO (FSException op (Just p) InvalidArgument msg)
@@ -53,68 +51,65 @@ newLinuxFS :: FilePath -> IO (FS LinuxFile)
 newLinuxFS base = do
   absolute <- D.makeAbsolute base
   let path p = foldl (FP.</>) absolute (map fileNameString (pathComponents p))
-      withPath p k = withCString (path p) k
-      open p mode = mask_ $ withPath p $ \s -> do
-        let m = case mode of ReadOnly -> 0; ReadWrite -> 1; CreateNew -> 2; OpenOrCreate -> 3
-        fd <- c_open s m
-        if fd < 0 then failure "openFile" p fd else do
-          -- A successful creating open includes the parent barrier. Closing on
-          -- failure does not undo a name which may already have been created.
-          when (mode == CreateNew || mode == OpenOrCreate) $ do
-            result <- c_parent_sync s
-            when (result < 0) $ do
-              _ <- c_close fd
-              failure "openFile: parent sync" p result
-          pure (LinuxFile fd p)
-      close (LinuxFile fd p) = c_close fd >>= check "closeFile" p
-      lock (LinuxFile fd p) = c_lock fd >>= check "lockExclusive" p
-      readFileAt (LinuxFile fd p) (Offset off) count = do
+      dirFlags = IO.defaultFileFlags { IO.directory=True, IO.cloexec=True }
+      syncParent p = bracket (IO.openFd (FP.takeDirectory (path p)) IO.ReadOnly dirFlags)
+                             IO.closeFd Unix.fileSynchronise
+      open p mode = translate "openFile" p $ mask_ $ do
+        let access = if mode == ReadOnly then IO.ReadOnly else IO.ReadWrite
+            flags = IO.defaultFileFlags
+              { IO.creat = if mode == CreateNew || mode == OpenOrCreate then Just 0o600 else Nothing
+              , IO.exclusive = mode == CreateNew, IO.cloexec=True }
+        fd <- IO.openFd (path p) access flags
+        (when (mode == CreateNew || mode == OpenOrCreate) (syncParent p)
+          >> pure (LinuxFile fd p)) `onException` IO.closeFd fd
+      close (LinuxFile fd p) = translate "closeFile" p (IO.closeFd fd)
+      lock (LinuxFile fd p) = translate "lockExclusive" p (Native.lockExclusive fd)
+      readFileAt (LinuxFile fd p) (Offset off) count = translate "readAt" p $ do
         range "readAt" p off count
         if count == 0 then pure BS.empty else allocaBytes count $ \buf -> do
           let loop done
                 | done == count = pure done
                 | otherwise = do
                     let n = min (count-done) 0x7ffff000
-                    got <- c_read fd (buf `plusPtr` done) (fromIntegral n) (fromIntegral off + fromIntegral done)
-                    if got < 0 then failure "readAt" p (fromIntegral got)
-                    else if got == 0 then pure done else loop (done + fromIntegral got)
+                    got <- Native.readAt fd (buf `plusPtr` done) n (fromIntegral off + fromIntegral done)
+                    if got == 0 then pure done else loop (done + got)
           got <- loop 0
           BS.packCStringLen (castPtr buf, got)
-      writeFileAt (LinuxFile fd p) (Offset off) bytes = do
+      writeFileAt (LinuxFile fd p) (Offset off) bytes = translate "writeAt" p $ do
         let count = BS.length bytes
         range "writeAt" p off count
         BS.useAsCString bytes $ \buf -> let
           loop done | done == count = pure ()
                     | otherwise = do
               let n = min (count-done) 0x7ffff000
-              written <- c_write fd (buf `plusPtr` done) (fromIntegral n) (fromIntegral off + fromIntegral done)
-              if written < 0 then failure "writeAt" p (fromIntegral written)
-              else if written == 0 then throwIO (FSException "writeAt" (Just p) OtherIOError "write made no progress")
-              else loop (done + fromIntegral written)
+              written <- Native.writeAt fd (buf `plusPtr` done) n (fromIntegral off + fromIntegral done)
+              if written == 0 then throwIO (FSException "writeAt" (Just p) OtherIOError "write made no progress")
+              else loop (done + written)
           in loop 0
-      size (LinuxFile fd p) = alloca $ \out -> do
-        c_size fd out >>= check "getFileSize" p
-        n <- peek out
+      size (LinuxFile fd p) = translate "getFileSize" p $ do
+        n <- Files.fileSize <$> Files.getFdStatus fd
         if n < 0 then invalid "getFileSize" p "negative file size" else pure (Size (fromIntegral n))
-      truncateFile (LinuxFile fd p) (Size n) = do
+      truncateFile (LinuxFile fd p) (Size n) = translate "setFileSize" p $ do
         when (toInteger n > maxOffset) (invalid "setFileSize" p "size outside signed 64-bit range")
-        c_truncate fd (fromIntegral n) >>= check "setFileSize" p
-      sync (LinuxFile fd p) = c_sync fd >>= check "syncFile" p
-      move replace a b = do
+        Files.setFdSize fd (fromIntegral n)
+      sync (LinuxFile fd p) = translate "syncFile" p (Unix.fileSynchronise fd)
+      move replace a b = translate (if replace then "replaceFile" else "renameFile") a $ do
         unless (parent a /= Nothing && parent a == parent b) (invalid "rename" a "source and destination must share a parent")
-        withPath a $ \x -> withPath b $ \y -> c_rename x y replace >>= check "rename" a
-      remove dir p = case parent p of
-        Nothing -> invalid "remove" p "cannot remove root"
-        Just _ -> withPath p $ \s -> c_remove s dir >>= check "remove" p
-      mkdir p = case parent p of
-        Nothing -> invalid "createDirectory" p "cannot create root"
-        Just _ -> withPath p $ \s -> c_mkdir s >>= check "createDirectory" p
-      list p = do
-        result <- try (D.listDirectory (path p))
-        case result of
-          Left e -> throwIO (FSException "listDirectory" (Just p) OtherIOError (displayException (e :: IOException)))
-          Right names -> mapM (either (invalid "listDirectory" p) pure . fileName) names
+        if replace then Files.rename (path a) (path b) else Native.renameNoReplace (path a) (path b)
+        syncParent b
+      remove isDir p = translate (if isDir then "removeDirectory" else "removeFile") p $ do
+        when (parent p == Nothing) (invalid "remove" p "cannot remove root")
+        let operation = if isDir then Dir.removeDirectory else Files.removeLink
+        operation (path p) `catch` \e -> if isDoesNotExistError e then pure () else throwIO (e :: IOException)
+        syncParent p
+      mkdir p = translate "createDirectory" p $ do
+        when (parent p == Nothing) (invalid "createDirectory" p "cannot create root")
+        Dir.createDirectory (path p) 0o700
+        syncParent p
+      list p = translate "listDirectory" p $ do
+        names <- D.listDirectory (path p)
+        mapM (either (invalid "listDirectory" p) pure . fileName) names
   pure FS { openFile=open, closeFile=close, lockExclusive=lock, readAt=readFileAt
           , writeAt=writeFileAt, getFileSize=size, setFileSize=truncateFile, syncFile=sync
-          , renameFile=move 0, replaceFile=move 1, removeFile=remove 0
-          , listDirectory=list, createDirectory=mkdir, removeDirectory=remove 1 }
+          , renameFile=move False, replaceFile=move True, removeFile=remove False
+          , listDirectory=list, createDirectory=mkdir, removeDirectory=remove True }

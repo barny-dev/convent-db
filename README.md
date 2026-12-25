@@ -4,7 +4,8 @@ Haskell proof of concept.
 
 The `ConventDB.FS` interface exposes root-relative paths, positional I/O,
 locking, file synchronization and namespace operations. `ConventDB.FS.Linux`
-implements it for Linux with local C bindings. Namespace changes include the
+implements it with the `unix` package and isolated native wrappers for
+positional I/O, `flock`, and no-replace rename. Namespace changes include the
 parent-directory synchronization barrier; writes to file contents still need
 `syncFile`. Callers own ordering, locking lifetime and recovery.
 

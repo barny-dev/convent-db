@@ -48,6 +48,27 @@ common fs = do
  assertEqual "rename" (B.pack "\0\0") =<< readEntireFile fs b
  removeFile fs b
  removeFile fs b
+ expectError NotFound (openFile fs a ReadOnly)
+ let dir = root ConventDB.FS.</> name "dir"
+     nested = dir ConventDB.FS.</> name "nested"
+ createDirectory fs dir
+ inside <- openFile fs nested CreateNew
+ closeFile fs inside
+ assertEqual "list directory" [name "nested"] =<< listDirectory fs dir
+ removeFile fs nested
+ removeDirectory fs dir
+ removeDirectory fs dir
+ old <- openFile fs a CreateNew
+ writeAt fs old (Offset 0) (B.pack "old")
+ new <- openFile fs b CreateNew
+ writeAt fs new (Offset 0) (B.pack "new")
+ syncFile fs new
+ replaceFile fs b a
+ assertEqual "replacement path" (B.pack "new") =<< readEntireFile fs a
+ assertEqual "old descriptor retains old inode" (B.pack "old") =<< readAt fs old (Offset 0) 3
+ closeFile fs old
+ closeFile fs new
+ removeFile fs a
 
 sim :: IO ()
 sim = do
