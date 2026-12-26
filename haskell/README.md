@@ -18,3 +18,6 @@ power loss, not partial writes, torn sectors or spontaneous persistence.
 Run `cabal test` on Linux with GHC, Cabal and the C toolchain installed. The
 Linux implementation assumes a local filesystem supporting directory fsync,
 `flock` and `renameat2` with `RENAME_NOREPLACE`.
+
+See [FS-FOLLOWUPS.md](FS-FOLLOWUPS.md) for accepted simulator limitations and
+pending filesystem and database integration tests.

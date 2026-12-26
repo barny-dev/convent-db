@@ -5,6 +5,8 @@ module ConventDB.FS.Linux.Native (lockExclusive, readAt, writeAt, renameNoReplac
 
 import Foreign
 import Foreign.C
+import qualified GHC.Foreign as GHC
+import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Types (Fd(..))
 
 foreign import ccall safe "cv_lock" c_lock :: CInt -> IO CInt
@@ -27,5 +29,7 @@ writeAt :: Fd -> Ptr a -> Int -> Int64 -> IO Int
 writeAt (Fd fd) ptr count off = fromIntegral <$> (c_write fd ptr (fromIntegral count) off >>= check "pwrite")
 
 renameNoReplace :: FilePath -> FilePath -> IO ()
-renameNoReplace a b = withCString a $ \x -> withCString b $ \y ->
-  c_rename x y >>= check "renameat2" >> pure ()
+renameNoReplace a b = do
+  encoding <- getFileSystemEncoding
+  GHC.withCString encoding a $ \x -> GHC.withCString encoding b $ \y ->
+    c_rename x y >>= check "renameat2" >> pure ()

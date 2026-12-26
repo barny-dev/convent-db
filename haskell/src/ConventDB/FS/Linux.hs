@@ -112,8 +112,16 @@ sync (LinuxFile fd p) = translate "syncFile" p (Unix.fileSynchronise fd)
 move :: FilePath -> Bool -> Path -> Path -> IO ()
 move base replace a b = translate (if replace then "replaceFile" else "renameFile") a $ do
   unless (parent a /= Nothing && parent a == parent b) (invalid "rename" a "source and destination must share a parent")
-  if replace then Files.rename (path base a) (path base b) else Native.renameNoReplace (path base a) (path base b)
+  if replace then Files.rename (path base a) (path base b) else noReplace a (path base a) (path base b)
   syncParent base b
+-- EINVAL from renameat2 may also have other causes, but with fixed flags and
+-- same-parent paths it can indicate unsupported RENAME_NOREPLACE.
+noReplace :: Path -> FilePath -> FilePath -> IO ()
+noReplace p a b = Native.renameNoReplace a b `catch` \e ->
+  if (Errno <$> ioe_errno (e :: IOException)) == Just eINVAL
+    then throwIO (FSException "renameFile" (Just p) UnsupportedOperation (displayException e))
+    else throwIO e
+
 remove :: FilePath -> Bool -> Path -> IO ()
 remove base isDir p = translate (if isDir then "removeDirectory" else "removeFile") p $ do
   when (parent p == Nothing) (invalid "remove" p "cannot remove root")

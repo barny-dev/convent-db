@@ -23,6 +23,13 @@ expectError kind action = do
     Left e -> assertEqual "error category" kind (fsError e)
     Right _ -> error ("expected " ++ show kind)
 
+expectCrash :: CrashKind -> IO a -> IO ()
+expectCrash kind action = do
+  result <- try (action >> pure ())
+  case result of
+    Left (SimCrash actual) -> assertEqual "crash kind" kind actual
+    Right _ -> error ("expected crash " ++ show kind)
+
 common :: FS f -> IO ()
 common fs = do
  let a=root ConventDB.FS.</> name "a"; b=root ConventDB.FS.</> name "b"
@@ -80,23 +87,57 @@ sim = do
  syncFile fs f
  writeAt fs f (Offset 0) (B.pack "new")
  injectFault control "syncFile" 1 (CrashBefore PowerLoss)
- r <- try (syncFile fs f) :: IO (Either SimCrash ())
- case r of Left _ -> pure (); Right _ -> error "expected crash"
+ expectCrash PowerLoss (syncFile fs f)
+ expectError OtherIOError (listDirectory fs root)
  closeFile fs f
  restart control
  assertEqual "power loss before sync" (B.pack "old") =<< readEntireFile fs p
  f2 <- openFile fs p ReadWrite
  writeAt fs f2 (Offset 0) (B.pack "new")
  injectFault control "syncFile" 1 (CrashAfter PowerLoss)
- _ <- try (syncFile fs f2) :: IO (Either SimCrash ())
+ expectCrash PowerLoss (syncFile fs f2)
  restart control
  assertEqual "power loss after sync" (B.pack "new") =<< readEntireFile fs p
  f3 <- openFile fs p ReadWrite
  writeAt fs f3 (Offset 0) (B.pack "tmp")
  injectFault control "getFileSize" 1 (CrashBefore ProcessCrash)
- _ <- try (getFileSize fs f3) :: IO (Either SimCrash Size)
+ expectCrash ProcessCrash (getFileSize fs f3)
  restart control
  assertEqual "process crash retains cache" (B.pack "tmp") =<< readEntireFile fs p
+ expectError InvalidArgument (readAt fs f3 (Offset 0) 3)
+ injectFault control "getFileSize" 1 (CrashBefore PowerLoss)
+ f4 <- openFile fs p ReadWrite
+ expectCrash PowerLoss (getFileSize fs f4)
+ restart control
+ assertEqual "later power loss discards unsynced data" (B.pack "new") =<< readEntireFile fs p
+ injectFault control "openFile" 1 (CrashAfter ProcessCrash)
+ expectError NotFound (openFile fs (root ConventDB.FS.</> name "missing") ReadOnly)
+ f5 <- openFile fs p ReadWrite
+ injectFault control "writeAt" 1 (Fail StorageExhausted)
+ expectError StorageExhausted (writeAt fs f5 (Offset 0) (B.pack "bad"))
+ assertEqual "failed write unchanged" (B.pack "new") =<< readAt fs f5 (Offset 0) 3
+ injectFault control "getFileSize" 2 (CrashBefore ProcessCrash)
+ assertEqual "first occurrence succeeds" (Size 3) =<< getFileSize fs f5
+ lockExclusive fs f5
+ expectCrash ProcessCrash (getFileSize fs f5)
+ restart control
+ f6 <- openFile fs p ReadWrite
+ lockExclusive fs f6
+ closeFile fs f6
+
+sparse :: FS f -> IO ()
+sparse fs = do
+ let p = root ConventDB.FS.</> name "large-sparse"
+     offset = 4294967303
+     bytes = B.pack "sparse"
+ f <- openFile fs p CreateNew
+ writeAt fs f (Offset offset) bytes
+ syncFile fs f
+ assertEqual "large offset read" bytes =<< readAt fs f (Offset offset) (B.length bytes)
+ assertEqual "large offset size" (Size (offset + fromIntegral (B.length bytes))) =<< getFileSize fs f
+ assertEqual "sparse hole" (B.replicate 8 '\0') =<< readAt fs f (Offset (offset - 8)) 8
+ closeFile fs f
+ removeFile fs p
 
 main :: IO ()
 main = do
@@ -107,4 +148,5 @@ main = do
  bracket_ (D.createDirectory dir) (D.removePathForcibly dir) $ do
    fs <- newLinuxFS dir
    common fs
+   sparse fs
  putStrLn "filesystem tests passed"

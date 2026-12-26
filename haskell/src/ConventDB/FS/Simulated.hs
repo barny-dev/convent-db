@@ -51,7 +51,10 @@ call state op path f = do
       Just (name, 1, Fail e) | name == op -> pure (s {fault=Nothing}, Failure (err op path e "injected fault"))
       Just (name, 1, CrashBefore k) | name == op -> pure (crash k s {fault=Nothing}, Crashed k)
       pending -> do
-        let s0 = case pending of Just (name,n,x) | name == op && n > 1 -> s {fault=Just (name,n-1,x)}; _ -> s
+        let s0 = case pending of
+              Just (name,1,CrashAfter _) | name == op -> s {fault=Nothing}
+              Just (name,n,x) | name == op && n > 1 -> s {fault=Just (name,n-1,x)}
+              _ -> s
         case f s0 of
           Left e -> pure (s0, Failure e)
           Right (s1,a) -> case pending of
