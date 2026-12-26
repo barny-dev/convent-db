@@ -379,6 +379,74 @@ replacementFailure = do
   assertEq "failed compaction retains P" (WSID 52) =<< readTVarIO p
   assertEq "failed compaction does not notify" 1 =<< readTVarIO notices
 
+ioFailures :: IO ()
+ioFailures = do
+  (fs,control) <- newSimulatedFS
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,_) <- right (prepareEntry c40 (WSID 47))
+  seed fs reclamationPath (encodeHeader (WSID 40) <> b47)
+  injectFault control "readAt" 2 (Fail OtherIOError)
+  expectFS OtherIOError (inspectReclamation fs)
+  let originalRead = readAt fs
+      short = fs { readAt = \h offset n -> do
+        bytes <- originalRead h offset n
+        pure (if offset == Offset 20 then B.take 3 bytes else bytes) }
+  expectFS UnexpectedEOF (inspectReclamation short)
+
+invalidHeaders :: IO ()
+invalidHeaders = do
+  forM_ [B.replicate 20 0, B.take 19 (encodeHeader (WSID 40)) <> "x"] $ \bytes -> do
+    (fs,_) <- newSimulatedFS
+    seed fs reclamationPath (bytes <> B.replicate 24 0)
+    expectMeta InvalidReclamationHeader (inspectReclamation fs)
+  ident <- right (identity (B.pack [0..15]))
+  let good = encodeBootstrap ident
+      versionPrefix = B.take 8 good <> B.pack [2,0,0,0] <> B.take 16 (B.drop 12 good)
+      checksum = crc32c versionPrefix
+      le32 n = B.pack [fromIntegral n,fromIntegral (n `div` 256),fromIntegral (n `div` 65536),fromIntegral (n `div` 16777216)]
+      versioned = versionPrefix <> le32 checksum
+  assertEq "unsupported version" (Left (UnsupportedDatabaseVersion 2)) (decodeBootstrap versioned)
+  assertEq "bad bootstrap CRC" (Left InvalidBootstrap) (decodeBootstrap (B.take 31 good <> B.singleton 0))
+
+collision :: IO ()
+collision = do
+  (fs,_) <- newSimulatedFS
+  seed fs (name "bootstrap.dat.tmp.0") "leftover"
+  ident <- right (identity (B.pack [0..15]))
+  installBootstrap fs ident
+  assertEq "temporary collision ignored" ident =<< readBootstrap fs
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  seed fs (name "reclamation.dat.tmp.0") "leftover"
+  c <- compact fs (WSID 40)
+  assertEq "compaction collision" (WSID 40,20) (covered c,next c)
+
+publicationBound :: IO ()
+publicationBound = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  p <- newTVarIO (WSID 40)
+  r <- newTVarIO (WSID 52)
+  notices <- newTVarIO (0 :: Int)
+  entered <- newEmptyMVar
+  release <- newEmptyMVar
+  done <- newEmptyMVar
+  let original = syncFile fs
+      gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> original h }
+      hooks = Hooks (readTVar r) (\_ -> modifyTVar' notices (+1))
+  _ <- forkIO $ do
+    result <- try (persistOnce gated hooks p c) :: IO (Either MetadataError Cursor)
+    putMVar done result
+  await "bound sync" (takeMVar entered)
+  atomically (writeTVar r (WSID 51))
+  putMVar release ()
+  result <- await "bound failure" (takeMVar done)
+  assertEq "bound regression rejected" (Left InvalidReclamationProgress) result
+  assertEq "bound failure retains P" (WSID 40) =<< readTVarIO p
+  assertEq "bound failure no callback" 0 =<< readTVarIO notices
+  atomically (writeTVar p (WSID 39))
+  expectMeta InvalidReclamationProgress (persistOnce fs hooks p c)
+
 main :: IO ()
 main = do
   golden
@@ -400,4 +468,8 @@ main = do
   idleCompaction
   stopDuringAppend
   replacementFailure
+  ioFailures
+  invalidHeaders
+  collision
+  publicationBound
   putStrLn "metadata tests passed"
