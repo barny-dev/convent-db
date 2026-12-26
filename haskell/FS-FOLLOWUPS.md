@@ -19,7 +19,7 @@ Each simplification limits the failures represented by `ConventDB.FS.Simulated`;
 | Item | Limitation, consequence, reason and trigger |
 |---|---|
 | Crash isolation (`Simulated.call`, `restart`) | Old workers holding the same FS record can issue path operations after restart, contaminating the new execution. The intended harness must cancel and join all workers and finish cleanup before restart; cleanup exceptions can also obscure `SimCrash` during unwinding. Execution supervision is outside this FS change; revisit epoch-bound records and exception preservation if the harness cannot enforce isolation or reliably report the crash. |
-| Database root creation (`Linux.newLinuxFS`) | The backend assumes the root exists, leaving creation and parent synchronization unassigned; a newly created root could otherwise be lost after a crash. Bootstrap is not implemented; settle responsibility before implementing it. |
+| Database root creation (`Linux.newLinuxFS`) | The metadata layer implements bootstrap encoding, validation and installation. The future database creation coordinator must provision the root and synchronize its parent directory; database ownership and complete creation orchestration remain deferred. |
 | Handle diagnostics (`Simulated.getHandle`) | Handle-based `FSException`s lack the original path, making failures harder to diagnose. The PoC does not require that metadata; add it when debugging or consumers require path-specific diagnostics. |
 
 ## Deferred test coverage
@@ -48,7 +48,7 @@ These behaviors cannot be validated by filesystem tests alone. Their components 
 | Full ownership and PID protocol | Contention, owner death and PID handling remain unverified; test when database ownership/bootstrap is implemented. |
 | WAL durability publication and ordering | A durability frontier might advance across a gap; test with the WAL dispatcher and completion processing. |
 | Cell truncation and persistence | A shorter persisted value might retain a stale suffix; test when the Cell writer exists. |
-| Reclamation file compaction | Replacement and later appends might lose or corrupt progress; test with reclamation compaction. |
+| Reclamation file compaction | The metadata suite covers ordinary replacement and later append on Linux and the simulator, plus simulator call-boundary crashes during replacement. Native power-loss behavior and simulator limitations remain outside this test. |
 | WAL recycling and retirement | A crash might expose cleared or stale files under required names; test when recycling and retirement exist. |
 | Repeated crashes during recovery | Cleanup might not remain restartable; test when database recovery exists. |
 | Cross-language interoperability | Implementations might disagree on ownership, bytes or recovery; test when a second implementation is available. |
