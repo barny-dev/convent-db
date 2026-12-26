@@ -48,7 +48,7 @@ These behaviors cannot be validated by filesystem tests alone. Their components 
 | Full ownership and PID protocol | Contention, owner death and PID handling remain unverified; test when database ownership/bootstrap is implemented. |
 | WAL durability publication and ordering | A durability frontier might advance across a gap; test with the WAL dispatcher and completion processing. |
 | Cell truncation and persistence | A shorter persisted value might retain a stale suffix; test when the Cell writer exists. |
-| Reclamation file compaction | Replacement and later appends might lose or corrupt progress; test with reclamation compaction. |
+| Reclamation file compaction | The metadata suite covers ordinary replacement and later append on Linux and the simulator. Crash-boundary coverage remains a metadata follow-up until those cases are verified. |
 | WAL recycling and retirement | A crash might expose cleared or stale files under required names; test when recycling and retirement exist. |
 | Repeated crashes during recovery | Cleanup might not remain restartable; test when database recovery exists. |
 | Cross-language interoperability | Implementations might disagree on ownership, bytes or recovery; test when a second implementation is available. |

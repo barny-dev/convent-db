@@ -2,7 +2,6 @@ module ConventDB.Metadata.Runtime
   ( Config(..), defaultConfig, Hooks(..), Metadata(..), newMetadata
   , persistOnce, compactIfDue ) where
 
-import Control.Concurrent (registerDelay)
 import Control.Concurrent.STM
 import Control.Exception (mask, throwIO)
 import Control.Monad (unless, when)

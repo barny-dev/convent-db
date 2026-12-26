@@ -21,3 +21,8 @@ Linux implementation assumes a local filesystem supporting directory fsync,
 
 See [FS-FOLLOWUPS.md](FS-FOLLOWUPS.md) for accepted simulator limitations and
 pending filesystem and database integration tests.
+
+The metadata component provides bootstrap and reclamation persistence over the
+filesystem interface. Run its separate checks with
+`cabal test metadata-tests --test-show-details=direct`. Integration work and
+future cross-component checks are recorded in `METADATA-FOLLOWUPS.md`.

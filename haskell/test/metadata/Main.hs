@@ -6,7 +6,6 @@ import Control.Exception
 import Control.Monad (unless, forM_)
 import qualified Data.ByteString as B
 import Data.Char (digitToInt)
-import Data.Word (Word64)
 import qualified System.Directory as D
 import qualified System.FilePath as F
 import System.Posix.Process (getProcessID)
@@ -138,6 +137,60 @@ runtime = do
   atomically (writeTVar r (WSID 51))
   expectMeta InvalidReclamationProgress (persistOnce fs hooks p c52)
 
+seed :: FS f -> Path -> B.ByteString -> IO ()
+seed fs p bytes = withFile fs p CreateNew $ \h -> do
+  writeAt fs h (Offset 0) bytes
+  syncFile fs h
+
+malformed :: IO ()
+malformed = do
+  forM_ [0..19] $ \n -> do
+    (fs,_) <- newSimulatedFS
+    seed fs reclamationPath (B.replicate n 0)
+    expectMeta InvalidReclamationHeader (inspectReclamation fs)
+  forM_ [0..11] $ \n -> do
+    (fs,_) <- newSimulatedFS
+    c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+    (b47,c47) <- right (prepareEntry c40 (WSID 47))
+    (b52,c52) <- right (prepareEntry c47 (WSID 52))
+    let bad = if n == 0 then B.replicate 12 0 else B.take n (encodeEntry c52 (WSID 65))
+    seed fs reclamationPath (encodeHeader (WSID 40) <> b47 <> b52 <> bad)
+    s <- inspectReclamation fs
+    assertEq "suffix coverage" (WSID 52,44) (covered (accepted s),next (accepted s))
+    c <- stabilize fs s
+    assertEq "truncated suffix" 44 . B.length =<< readEntireFile fs reclamationPath
+    _ <- forceStartup fs c (WSID 65)
+    s65 <- inspectReclamation fs
+    assertEq "repaired suffix" (WSID 65,56) (covered (accepted s65),next (accepted s65))
+  forM_ [0,31,33] $ \n -> do
+    (fs,_) <- newSimulatedFS
+    seed fs (name "bootstrap.dat") (B.replicate n 0)
+    expectMeta InvalidBootstrap (readBootstrap fs)
+  (fs,_) <- newSimulatedFS
+  seed fs (name "bootstrap.dat.tmp.0") (B.replicate 32 0)
+  expectFS NotFound (readBootstrap fs)
+
+appendCrashes :: IO ()
+appendCrashes = forM_ [ProcessCrash, PowerLoss] $ \kind ->
+  forM_ [("writeAt",False),("writeAt",True),("syncFile",False),("syncFile",True)] $ \(operation,after) -> do
+    (fs,control) <- newSimulatedFS
+    seed fs reclamationPath (encodeHeader (WSID 40))
+    c <- inspectReclamation fs >>= stabilize fs
+    p <- newTVarIO (WSID 40)
+    r <- newTVarIO (WSID 52)
+    signals <- newTVarIO (0 :: Int)
+    let hooks = Hooks (readTVar r) (\_ -> modifyTVar' signals (+1))
+    injectFault control operation 1 (if after then CrashAfter kind else CrashBefore kind)
+    result <- try (persistOnce fs hooks p c) :: IO (Either SomeException Cursor)
+    case result of Right _ -> error "expected crash"; Left _ -> pure ()
+    assertEq "crash P unchanged" (WSID 40) =<< readTVarIO p
+    assertEq "crash no notification" 0 =<< readTVarIO signals
+    restart control
+    recovered <- inspectReclamation fs
+    let survived = (operation == "syncFile" && after) ||
+                   (kind == ProcessCrash && (operation == "syncFile" || after))
+    assertEq "crash recovered" (WSID (if survived then 52 else 40)) (covered (accepted recovered))
+
 main :: IO ()
 main = do
   golden
@@ -149,4 +202,6 @@ main = do
   bracket_ (D.createDirectory dir) (D.removePathForcibly dir) $ newLinuxFS dir >>= common
   forM_ [False, True] twoCrashes
   runtime
+  malformed
+  appendCrashes
   putStrLn "metadata tests passed"
