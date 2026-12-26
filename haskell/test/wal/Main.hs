@@ -6,6 +6,7 @@ import Control.Monad (unless)
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
+import Data.Maybe (isNothing)
 import Data.Word (Word8)
 import Numeric (readHex)
 
@@ -32,4 +33,4 @@ main = do
     check "EOF" (Codec.encodeEOF w == eof && Codec.decodeRecord eof == Right (Codec.EOF w, 13))
     check "short record" (Codec.decodeRecord (ByteString.take 27 record) == Left Codec.InvalidRecord)
     check "empty content" (Codec.encodeRecord w 0 "" == Left Codec.InvalidLength)
-    check "filename" (Codec.parseFilename (Codec.filename 42) == Just 42 && Codec.parseFilename "000000000000002A.wal" == Nothing)
+    check "filename" (Codec.parseFilename (Codec.filename 42) == Just 42 && isNothing (Codec.parseFilename "000000000000002A.wal"))

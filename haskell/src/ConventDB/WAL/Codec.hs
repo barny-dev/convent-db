@@ -22,7 +22,7 @@ import Data.Binary.Put qualified as Put
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as ByteString.Lazy
-import Data.Char (digitToInt)
+import Data.Char (digitToInt, isDigit)
 import Data.Word (Word32, Word64)
 import Numeric (showHex)
 
@@ -108,8 +108,8 @@ filename index = replicate (16 - length digits) '0' <> digits <> ".wal"
 
 parseFilename :: String -> Maybe Word64
 parseFilename name
-    | length name /= 20 || drop 16 name /= ".wal" || any (not . hexDigit) digits = Nothing
+    | length name /= 20 || drop 16 name /= ".wal" || not (all hexDigit digits) = Nothing
     | otherwise = Just (foldl (\n c -> n * 16 + fromIntegral (digitToInt c)) 0 digits)
   where
     digits = take 16 name
-    hexDigit c = c >= '0' && c <= '9' || c >= 'a' && c <= 'f'
+    hexDigit c = isDigit c || c >= 'a' && c <= 'f'
