@@ -19,7 +19,7 @@ Each simplification limits the failures represented by `ConventDB.FS.Simulated`;
 | Item | Limitation, consequence, reason and trigger |
 |---|---|
 | Crash isolation (`Simulated.call`, `restart`) | Old workers holding the same FS record can issue path operations after restart, contaminating the new execution. The intended harness must cancel and join all workers and finish cleanup before restart; cleanup exceptions can also obscure `SimCrash` during unwinding. Execution supervision is outside this FS change; revisit epoch-bound records and exception preservation if the harness cannot enforce isolation or reliably report the crash. |
-| Database root creation (`Linux.newLinuxFS`) | The backend assumes the root exists, leaving creation and parent synchronization unassigned; a newly created root could otherwise be lost after a crash. Bootstrap is not implemented; settle responsibility before implementing it. |
+| Database root creation (`Linux.newLinuxFS`) | The metadata layer implements bootstrap encoding, validation and installation. The future database creation coordinator must provision the root and synchronize its parent directory; database ownership and complete creation orchestration remain deferred. |
 | Handle diagnostics (`Simulated.getHandle`) | Handle-based `FSException`s lack the original path, making failures harder to diagnose. The PoC does not require that metadata; add it when debugging or consumers require path-specific diagnostics. |
 
 ## Deferred test coverage

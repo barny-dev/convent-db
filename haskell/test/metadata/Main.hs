@@ -7,6 +7,8 @@ import Control.Exception hiding (handle)
 import Control.Monad (unless, forM_)
 import qualified Data.ByteString as B
 import Data.Char (digitToInt)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isInfixOf)
 import qualified System.Directory as D
 import qualified System.FilePath as F
 import System.Posix.Process (getProcessID)
@@ -22,7 +24,7 @@ import ConventDB.Metadata.Runtime
 import ConventDB.WSID
 
 assertEq :: (Eq a, Show a) => String -> a -> a -> IO ()
-assertEq name a b = unless (a == b) (error (name ++ ": expected " ++ show a ++ ", got " ++ show b))
+assertEq label a b = unless (a == b) (error (label ++ ": expected " ++ show a ++ ", got " ++ show b))
 hex :: String -> B.ByteString
 hex [] = B.empty
 hex (x:y:xs) = B.cons (fromIntegral (digitToInt x * 16 + digitToInt y)) (hex xs)
@@ -41,6 +43,18 @@ expectMeta expected act = do
   case result of
     Left e -> assertEq "metadata failure" expected e
     Right () -> error "expected metadata failure"
+onlyWorker :: Service a -> IO Worker
+onlyWorker service = case workers service of
+  [worker] -> pure worker
+  ws -> error ("expected exactly one worker, got " ++ show (length ws))
+
+expectInterrupted :: String -> IO a -> IO ()
+expectInterrupted label action = do
+  result <- try (action >> pure ()) :: IO (Either SomeException ())
+  case result of
+    Left _ -> pure ()
+    Right () -> error (label ++ ": expected failure")
+
 name :: String -> Path
 name s = root </> either error id (fileName s)
 
@@ -86,12 +100,22 @@ common fs = do
   assertEq "initial coverage" (WSID 0) (covered (accepted s))
   c <- stabilize fs s
   c40 <- forceStartup fs c (WSID 40)
-  assertEq "equal startup" c40 =<< forceStartup fs c40 (WSID 40)
+  let noPersistence = fs { openFile = \_ _ -> error "unexpected persistence open" }
+  assertEq "equal startup" c40 =<< forceStartup noPersistence c40 (WSID 40)
   expectMeta InvalidReclamationProgress (forceStartup fs c40 (WSID 39))
   c47 <- forceStartup fs c40 (WSID 47)
   c52 <- forceStartup fs c47 (WSID 52)
   before <- readEntireFile fs reclamationPath
-  s52 <- inspectReclamation fs
+  let readOnlyFS = fs { openFile = \p mode -> if mode == ReadOnly then openFile fs p mode else error "inspection opened writable file"
+                      , writeAt = \_ _ _ -> error "inspection wrote"
+                      , setFileSize = \_ _ -> error "inspection truncated"
+                      , syncFile = \_ -> error "inspection synced"
+                      , renameFile = \_ _ -> error "inspection renamed"
+                      , replaceFile = \_ _ -> error "inspection replaced"
+                      , removeFile = \_ -> error "inspection removed"
+                      , createDirectory = \_ -> error "inspection created directory"
+                      , removeDirectory = \_ -> error "inspection removed directory" }
+  s52 <- inspectReclamation readOnlyFS
   assertEq "inspection read only" before =<< readEntireFile fs reclamationPath
   assertEq "coverage 52" (WSID 52) (covered (accepted s52))
   c' <- compact fs (covered c52)
@@ -99,6 +123,18 @@ common fs = do
   c65 <- forceStartup fs c' (WSID 65)
   assertEq "post-compaction entry" (encodeHeader (WSID 52) <> hex "4100000000000000d7d87bdc") =<< readEntireFile fs reclamationPath
   assertEq "reopened coverage" (covered c65) . covered . accepted =<< inspectReclamation fs
+  -- Simulate an interrupted append using a synchronized incomplete entry.
+  withFile fs reclamationPath ReadWrite $ \h -> do
+    writeAt fs h (Offset (next c65)) (B.take 5 (encodeEntry c65 (WSID 70)))
+    syncFile fs h
+  suffixScan <- inspectReclamation fs
+  assertEq "partial suffix accepted prefix" (WSID 65, 32, 37)
+    (covered (accepted suffixScan), next (accepted suffixScan), observed suffixScan)
+  repaired <- stabilize fs suffixScan
+  withFile fs reclamationPath ReadOnly $ \h -> assertEq "suffix repair size" (Size 32) =<< getFileSize fs h
+  _ <- forceStartup fs repaired (WSID 70)
+  reopened <- inspectReclamation fs
+  assertEq "repaired reopen" (WSID 70, 44) (covered (accepted reopened), next (accepted reopened))
 
 -- A second power loss must preserve a complete process-crash survivor only
 -- when stabilization synchronized that clean prefix.
@@ -111,13 +147,13 @@ twoCrashes doStabilize = do
   s <- inspectReclamation fs
   c <- stabilize fs s
   injectFault control "writeAt" 1 (CrashAfter ProcessCrash)
-  _ <- try (forceStartup fs c (WSID 52)) :: IO (Either SomeException Cursor)
+  expectInterrupted "first process crash" (forceStartup fs c (WSID 52))
   restart control
   s52 <- inspectReclamation fs
   assertEq "surviving prefix" (WSID 52, 32, 32) (covered (accepted s52),next (accepted s52),observed s52)
   whenTrue doStabilize (stabilize fs s52 >> pure ())
   injectFault control "openFile" 1 (CrashBefore PowerLoss)
-  _ <- try (inspectReclamation fs) :: IO (Either SomeException Scan)
+  expectInterrupted "second power loss" (inspectReclamation fs)
   restart control
   final <- inspectReclamation fs
   assertEq "second crash" (WSID (if doStabilize then 52 else 40)) (covered (accepted final))
@@ -136,8 +172,12 @@ runtime = do
   c52 <- persistOnce fs hooks p c40
   assertEq "published" (WSID 52) =<< readTVarIO p
   assertEq "one notification" [WSID 52] =<< readTVarIO notifications
-  cSame <- persistOnce fs hooks p c52
+  let noPersistence = fs { openFile = \_ _ -> error "idle iteration opened file"
+                         , writeAt = \_ _ _ -> error "idle iteration wrote"
+                         , syncFile = \_ -> error "idle iteration synced" }
+  cSame <- persistOnce noPersistence hooks p c52
   assertEq "idle" c52 cSame
+  assertEq "idle does not notify" [WSID 52] =<< readTVarIO notifications
   atomically (writeTVar r (WSID 51))
   expectMeta InvalidReclamationProgress (persistOnce fs hooks p c52)
 
@@ -212,12 +252,12 @@ publicationRace = do
   _ <- forkIO $ do
     result <- try (persistOnce gated hooks p c40) :: IO (Either SomeException Cursor)
     putMVar done result
-  takeMVar entered
+  await "publication entered" (takeMVar entered)
   atomically (writeTVar r (WSID 65))
   assertEq "publication waits for sync" (WSID 40) =<< readTVarIO p
   assertEq "no notification before sync" [] =<< readTVarIO notices
   putMVar release ()
-  c52 <- takeMVar done >>= either throwIO pure
+  c52 <- await "publication complete" (takeMVar done) >>= either throwIO pure
   assertEq "captured publication" (WSID 52) =<< readTVarIO p
   assertEq "callback observes commit" [(WSID 52,WSID 52)] =<< readTVarIO notices
   c65 <- persistOnce fs hooks p c52
@@ -266,7 +306,7 @@ workerTests = do
   service <- newMetadata fs (Config 10000 4096) hooks (readTVar stopping) c
   assertEq "construction does not run" (WSID 40) =<< atomically (readPersisted (handle service))
   done <- newEmptyMVar
-  let [worker] = workers service
+  worker <- onlyWorker service
   _ <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either SomeException ())
     putMVar done result
@@ -316,8 +356,8 @@ failures = do
   seed fs reclamationPath (encodeHeader (WSID 40))
   scan <- inspectReclamation fs
   withFile fs reclamationPath ReadWrite $ \h -> writeAt fs h (Offset 20) "x"
-  expectMeta UnexpectedReclamationLength (stabilize fs scan)
-  expectMeta UnexpectedReclamationLength (forceStartup fs (accepted scan) (WSID 52))
+  expectMeta (UnexpectedReclamationLength 20 21) (stabilize fs scan)
+  expectMeta (UnexpectedReclamationLength 20 21) (forceStartup fs (accepted scan) (WSID 52))
   injectFault control "syncFile" 1 (Fail OtherIOError)
   scan' <- inspectReclamation fs
   expectFS OtherIOError (stabilize fs scan')
@@ -353,7 +393,7 @@ stopDuringAppend = do
       gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> originalSync h }
       hooks = Hooks (readTVar r) (\_ -> modifyTVar' count (+1))
   service <- newMetadata gated (Config 10000 1) hooks (readTVar stopping) c
-  let [worker] = workers service
+  worker <- onlyWorker service
   _ <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either SomeException ())
     putMVar done result
@@ -519,7 +559,7 @@ stopDuringCompaction = do
       gated = fs { replaceFile = \a b -> putMVar entered () >> takeMVar release >> originalReplace a b }
       hooks = Hooks (readTVar r) (\_ -> pure ())
   service <- newMetadata gated (Config 10000 2) hooks (readTVar stop) c52
-  let [worker] = workers service
+  worker <- onlyWorker service
   _ <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either SomeException ())
     putMVar done result
@@ -540,7 +580,7 @@ workerFailure = do
   done <- newEmptyMVar
   service <- newMetadata fs (Config 10000 1) (Hooks (readTVar r) (\_ -> pure ())) (pure False) c
   injectFault control "writeAt" 1 (Fail StorageExhausted)
-  let [worker] = workers service
+  worker <- onlyWorker service
   _ <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either FSException ())
     putMVar done result
@@ -561,7 +601,7 @@ cancelWorker = do
   done <- newEmptyMVar
   let gated = fs { syncFile = \_ -> putMVar entered () >> takeMVar gate }
   service <- newMetadata gated (Config 10000 2) (Hooks (readTVar r) (\_ -> pure ())) (pure False) c
-  let [worker] = workers service
+  worker <- onlyWorker service
   tid <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either SomeException ())
     putMVar done result
@@ -582,7 +622,7 @@ workerReplacementFailure = do
   done <- newEmptyMVar
   service <- newMetadata fs (Config 10000 1) (Hooks (readTVar r) (\_ -> modifyTVar' count (+1))) (pure False) c
   injectFault control "replaceFile" 1 (Fail OtherIOError)
-  let [worker] = workers service
+  worker <- onlyWorker service
   _ <- forkIO $ do
     result <- try (runWorker worker) :: IO (Either FSException ())
     putMVar done result
@@ -593,6 +633,81 @@ workerReplacementFailure = do
   assertEq "published before compaction failure" (WSID 52) =<< atomically (readPersisted (handle service))
   assertEq "only one publication" 1 =<< readTVarIO count
   expectMeta WorkerAlreadyRun (runWorker worker)
+
+maskingRegression :: IO ()
+maskingRegression = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  cursor <- inspectReclamation fs >>= stabilize fs
+  reclaimed <- newTVarIO (WSID 52)
+  stopped <- newTVarIO False
+  states <- newTVarIO ([] :: [(String, MaskingState)])
+  current <- newIORef ""
+  done <- newEmptyMVar
+  let record label = do
+        state <- getMaskingState
+        atomically $ modifyTVar' states (++ [(label,state)])
+      wrapped = fs
+        { writeAt = \h offset bytes -> do
+            let kind = if B.length bytes == 12 then "entry" else "temporary"
+            writeIORef current kind
+            record (kind ++ " write")
+            writeAt fs h offset bytes
+        , syncFile = \h -> do
+            kind <- readIORef current
+            record (kind ++ " sync")
+            syncFile fs h
+        , replaceFile = \a b -> do
+            record "replacement"
+            replaceFile fs a b
+            atomically (writeTVar stopped True)
+        }
+      hooks = Hooks (readTVar reclaimed) (\_ -> pure ())
+  service <- newMetadata wrapped (Config 10000 1) hooks (readTVar stopped) cursor
+  worker <- onlyWorker service
+  _ <- forkIO $ do
+    outcome <- try (runWorker worker) :: IO (Either SomeException ())
+    putMVar done outcome
+  outcome <- await "masking worker" (takeMVar done)
+  either throwIO pure outcome
+  assertEq "filesystem work masking states"
+    [("entry write",Unmasked), ("entry sync",Unmasked),
+     ("temporary write",Unmasked), ("temporary sync",Unmasked),
+     ("replacement",Unmasked)] =<< readTVarIO states
+
+diagnosticTests :: IO ()
+diagnosticTests = do
+  (fs,control) <- newSimulatedFS
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,_) <- right (prepareEntry c40 (WSID 47))
+  seed fs reclamationPath (encodeHeader (WSID 40) <> b47)
+  let originalRead = readAt fs
+      short = fs { readAt = \h off count -> do
+        bytes <- originalRead h off count
+        pure (if off == Offset 20 then B.take 3 bytes else bytes) }
+  readResult <- try (inspectReclamation short) :: IO (Either FSException Scan)
+  case readResult of
+    Right _ -> error "expected short read"
+    Left e -> do
+      assertEq "short read category" UnexpectedEOF (fsError e)
+      assertEq "short read operation" "readExactlyAt" (fsOperation e)
+      assertEq "short read path" (Just reclamationPath) (fsPath e)
+      unless ("offset 20" `isInfixOf` fsDiagnostic e && "read reclamation entry" `isInfixOf` fsDiagnostic e)
+        (error ("missing short read context: " ++ show e))
+  cursor <- inspectReclamation fs >>= stabilize fs
+  injectFault control "writeAt" 1 (Fail StorageExhausted)
+  appendResult <- try (forceStartup fs cursor (WSID 52)) :: IO (Either FSException Cursor)
+  case appendResult of
+    Right _ -> error "expected append failure"
+    Left e -> do
+      assertEq "append category" StorageExhausted (fsError e)
+      assertEq "append operation" "writeAt" (fsOperation e)
+      assertEq "append path" (Just reclamationPath) (fsPath e)
+      unless ("append reclamation" `isInfixOf` fsDiagnostic e && "offset 32" `isInfixOf` fsDiagnostic e && "injected fault" `isInfixOf` fsDiagnostic e)
+        (error ("missing append context: " ++ show e))
+  withFile fs reclamationPath ReadWrite $ \h -> writeAt fs h (Offset 32) "x"
+  lengthResult <- try (forceStartup fs cursor (WSID 52)) :: IO (Either MetadataError Cursor)
+  assertEq "length diagnostics" (Left (UnexpectedReclamationLength 32 33)) lengthResult
 
 main :: IO ()
 main = do
@@ -628,4 +743,6 @@ main = do
   workerFailure
   cancelWorker
   workerReplacementFailure
+  maskingRegression
+  diagnosticTests
   putStrLn "metadata tests passed"

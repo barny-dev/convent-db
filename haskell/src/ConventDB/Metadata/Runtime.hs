@@ -62,10 +62,10 @@ newMetadata fs config hooks stopping initial = do
               timer <- registerDelay (intervalMicros config)
               stop <- restore $ atomically $ waitForTickOrStop stopping (readTVar timer)
               unless stop $ do
-                c' <- persistOnce fs hooks p c
+                c' <- restore (persistOnce fs hooks p c)
                 nowStop <- atomically stopping
                 unless nowStop $ do
-                  c'' <- compactIfDue fs config p c'
+                  c'' <- restore (compactIfDue fs config p c')
                   loop c''
         loop initial
   pure (Service (Metadata (readTVar p)) [Worker "metadata" run])

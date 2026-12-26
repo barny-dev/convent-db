@@ -23,7 +23,7 @@ identityBytes :: DatabaseIdentity -> ByteString
 identityBytes (DatabaseIdentity b) = b
 
 data MetadataError = InvalidBootstrap | UnsupportedDatabaseVersion Word32
-  | InvalidReclamationHeader | UnexpectedReclamationLength
+  | InvalidReclamationHeader | UnexpectedReclamationLength Word64 Word64
   | InvalidReclamationProgress | OffsetOverflow | InvalidConfiguration
   | WorkerAlreadyRun deriving (Eq, Show)
 instance Exception MetadataError
