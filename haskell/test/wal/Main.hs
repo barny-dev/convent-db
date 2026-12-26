@@ -2,6 +2,8 @@
 
 module Main (main) where
 
+import Control.Concurrent (forkFinally)
+import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
@@ -9,14 +11,17 @@ import Control.Monad (unless)
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
 import ConventDB.FS.Simulated qualified as Simulated
+import ConventDB.Service qualified as Service
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
+import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
 import Data.Maybe (isNothing)
 import Data.Word (Word8)
 import Numeric (readHex)
+import System.Timeout qualified as Timeout
 
 hex :: String -> ByteString.ByteString
 hex [] = ByteString.empty
@@ -121,3 +126,27 @@ main = do
     failedRun <- Exception.try (FileExecutor.runAssignment failingFS failingAssignment) :: IO (Either SomeException ())
     failedWait <- Exception.try (STM.atomically (FileExecutor.awaitProgress failingExecutor failingProgress)) :: IO (Either SomeException FileExecutor.WriteProgress)
     check "failed sync wakes waiters" (either (const True) (const False) failedRun && either (const True) (const False) failedWait)
+    (poolFS, _) <- Simulated.newSimulatedFS
+    poolFailure <- STM.newTVarIO Nothing
+    service <- FilePool.new poolFS FS.root 0 0 2 poolFailure
+    joins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers service)
+    let pool = Service.handle service
+    STM.atomically (FilePool.requestFile pool)
+    activated <- Timeout.timeout 5000000 (STM.atomically (FilePool.activateNext pool (WSID 0)))
+    writeFile <- maybe (error "on-demand provisioning timed out") pure activated
+    STM.atomically (FileExecutor.finish (FilePool.fileExecutor writeFile))
+    completed <- Timeout.timeout 5000000 (STM.atomically (FileExecutor.awaitProgress (FilePool.fileExecutor writeFile) (FilePool.headerProgress writeFile)))
+    check "on-demand prepared header" (case completed of Just FileExecutor.Synced -> True; _ -> False)
+    _ <- STM.atomically (FileExecutor.awaitClosed (FilePool.fileExecutor writeFile))
+    STM.atomically (FilePool.stop pool)
+    joined <- Timeout.timeout 5000000 (mapM MVar.takeMVar joins)
+    check "pool workers joined" (maybe False (all (either (const False) (const True))) joined)
+    poolHeader <- FS.readEntireFile poolFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0)))
+    check "prepared file header" (poolHeader == header0)
