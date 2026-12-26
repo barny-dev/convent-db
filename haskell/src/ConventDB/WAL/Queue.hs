@@ -1,5 +1,3 @@
-{-# LANGUAGE BangPatterns #-}
-
 -- | Volatile WAL staging. The owner serializes dispatch and reclamation.
 module ConventDB.WAL.Queue
     ( Queue
@@ -11,12 +9,19 @@ module ConventDB.WAL.Queue
     , registerCapacityWakeup
     , readAdmission
     , takeDispatch
+    , markReadDurable
+    , coveredThrough
+    , popThrough
+    , Lease
+    , acquireRange
+    , release
     , stop
     ) where
 
-import Control.Concurrent.STM (STM, TMVar, TVar)
+import Control.Concurrent.STM (STM, TVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as Exception
+import Control.Monad (unless, when)
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WSID (WSID (WSID))
 import Data.Array (Array, (!))
@@ -34,8 +39,15 @@ data Entry = Entry
     }
     deriving (Eq, Show)
 
+data Slot = Slot
+    { slotEntry :: !Entry
+    , slotCovered :: !(TVar Bool)
+    , slotDispatched :: !(TVar Bool)
+    , slotReaders :: !(TVar Int)
+    }
+
 data Block = Block
-    { slots :: !(Array Int (TVar (Maybe Entry)))
+    { slots :: !(Array Int (TVar (Maybe Slot)))
     , nextBlock :: !(TVar (Maybe Block))
     }
 
@@ -47,10 +59,11 @@ data Queue = Queue
     , admission :: !(TVar WSID)
     , count :: !(TVar Int)
     , submission :: !(TVar Position)
+    , popPosition :: !(TVar Position)
     , writer :: !(TVar Position)
     , pending :: !(TVar Int)
     , reserve :: !(TVar [Block])
-    , wakeups :: !(TVar [TMVar ()])
+    , wakeups :: !(TVar [STM.TMVar ()])
     , failure :: !(TVar (Maybe String))
     }
 
@@ -73,12 +86,13 @@ new size bound initial
         a <- STM.newTVarIO initial
         n <- STM.newTVarIO 0
         pos <- STM.newTVarIO (Position first 0)
+        headPosition <- STM.newTVarIO (Position first 0)
         writerPosition <- STM.newTVarIO (Position first 0)
         undispatched <- STM.newTVarIO 0
         blocks <- STM.newTVarIO [spare]
         waiting <- STM.newTVarIO []
         failed <- STM.newTVarIO Nothing
-        pure (Queue size bound a n pos writerPosition undispatched blocks waiting failed)
+        pure (Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed)
 
 readAdmission :: Queue -> STM WSID
 readAdmission = STM.readTVar . admission
@@ -128,7 +142,10 @@ submit q suid build hook = Exception.mask_ loop
                                                     STM.writeTVar (nextBlock block) (Just b)
                                                     pure (b, 0)
                                             else pure (block, offset)
-                                    STM.writeTVar (slots target ! index) (Just (Entry candidate suid frame))
+                                    covered <- STM.newTVar False
+                                    dispatched <- STM.newTVar False
+                                    readers <- STM.newTVar 0
+                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame) covered dispatched readers))
                                     STM.writeTVar (submission q) (Position target (index + 1))
                                     STM.writeTVar (count q) (n + 1)
                                     STM.modifyTVar' (pending q) (+ 1)
@@ -143,14 +160,12 @@ replenish q = do
     block <- newBlock (blockSize q)
     STM.atomically $ do
         blocks <- STM.readTVar (reserve q)
-        if null blocks
-            then STM.writeTVar (reserve q) [block] >> signal q
-            else pure ()
+        when (null blocks) $ STM.writeTVar (reserve q) [block] >> signal q
 
 {- | Atomically recheck availability or register a nonblocking scheduler wakeup.
 Returns True if the caller should schedule itself immediately.
 -}
-registerCapacityWakeup :: Queue -> TMVar () -> STM Bool
+registerCapacityWakeup :: Queue -> STM.TMVar () -> STM Bool
 registerCapacityWakeup q wake = do
     failed <- STM.readTVar (failure q)
     n <- STM.readTVar (count q)
@@ -185,13 +200,130 @@ takeDispatch q = do
             value <- STM.readTVar (slots block ! index)
             case value of
                 Nothing -> STM.retry
-                Just entry -> do
+                Just slot -> do
+                    STM.writeTVar (slotDispatched slot) True
                     STM.writeTVar (writer q) (Position block (index + 1))
                     STM.writeTVar (pending q) (remaining - 1)
-                    pure (Just entry)
+                    pure (Just (slotEntry slot))
 
 -- | Close admission and wake parked handlers so they can observe the failure.
 stop :: Queue -> String -> STM ()
 stop q reason = do
     STM.writeTVar (failure q) (Just reason)
     signal q
+
+-- Resolve a position when another occupied slot is known to exist.
+resolve :: Queue -> Position -> STM (Block, Int)
+resolve q (Position block offset)
+    | offset < blockSize q = pure (block, offset)
+    | otherwise = do
+        successor <- STM.readTVar (nextBlock block)
+        case successor of
+            Nothing -> STM.retry
+            Just next -> pure (next, 0)
+
+-- Walk exactly the retained slot count; the queue owner supplies a durability
+-- report only after the corresponding SU has become read-durable.
+markReadDurable :: Queue -> Word64 -> WSID -> STM ()
+markReadDurable q suid upper = do
+    size <- STM.readTVar (count q)
+    start <- STM.readTVar (popPosition q)
+    let go 0 _ = pure ()
+        go n pos = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.retry
+                Just slot -> do
+                    let entry = slotEntry slot
+                    when (entrySUID entry == suid && entryWSID entry <= upper) $
+                        STM.writeTVar (slotCovered slot) True
+                    go (n - 1) (Position block (index + 1))
+    go size start
+
+-- | Find the contiguous covered prefix, independent of persisted metadata.
+coveredThrough :: Queue -> WSID -> STM WSID
+coveredThrough q base = do
+    size <- STM.readTVar (count q)
+    start <- STM.readTVar (popPosition q)
+    let go 0 _ frontier = pure frontier
+        go n pos frontier = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.retry
+                Just slot -> do
+                    covered <- STM.readTVar (slotCovered slot)
+                    if covered
+                        then go (n - 1) (Position block (index + 1)) (entryWSID (slotEntry slot))
+                        else pure frontier
+    go size start base
+
+{- | Reclaim covered dispatched entries through the supplied frontier.
+Active range leases prevent their slots from being popped.
+-}
+popThrough :: Queue -> WSID -> STM (Maybe WSID)
+popThrough q upper = go Nothing
+  where
+    go lastPopped = do
+        size <- STM.readTVar (count q)
+        if size == 0
+            then pure lastPopped
+            else do
+                position@(Position old offset) <- STM.readTVar (popPosition q)
+                (block, index) <- resolve q position
+                value <- STM.readTVar (slots block ! index)
+                case value of
+                    Nothing -> STM.retry
+                    Just slot -> do
+                        covered <- STM.readTVar (slotCovered slot)
+                        dispatched <- STM.readTVar (slotDispatched slot)
+                        readers <- STM.readTVar (slotReaders slot)
+                        let wsid = entryWSID (slotEntry slot)
+                        if not covered || not dispatched || readers /= 0 || wsid > upper
+                            then pure lastPopped
+                            else do
+                                when (offset == blockSize q) $ do
+                                    Position writerBlock writerOffset <- STM.readTVar (writer q)
+                                    when (nextBlock writerBlock == nextBlock old && writerOffset == blockSize q) $
+                                        STM.writeTVar (writer q) (Position block 0)
+                                    STM.writeTVar (nextBlock old) Nothing
+                                    blocks <- STM.readTVar (reserve q)
+                                    when (null blocks) $ STM.writeTVar (reserve q) [old]
+                                STM.writeTVar (slots block ! index) Nothing
+                                STM.writeTVar (popPosition q) (Position block (index + 1))
+                                STM.writeTVar (count q) (size - 1)
+                                signal q
+                                go (Just wsid)
+
+-- | A lease pins all selected slots until released.
+data Lease = Lease !Queue ![Slot] !(TVar Bool)
+
+acquireRange :: Queue -> Word64 -> WSID -> WSID -> STM ([Entry], Lease)
+acquireRange q suid lower upper = do
+    size <- STM.readTVar (count q)
+    start <- STM.readTVar (popPosition q)
+    let go 0 _ selected = pure (reverse selected)
+        go n pos selected = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.retry
+                Just slot -> do
+                    let entry = slotEntry slot
+                    if entrySUID entry == suid && entryWSID entry > lower && entryWSID entry <= upper
+                        then do
+                            STM.modifyTVar' (slotReaders slot) (+ 1)
+                            go (n - 1) (Position block (index + 1)) (slot : selected)
+                        else go (n - 1) (Position block (index + 1)) selected
+    selected <- go size start []
+    released <- STM.newTVar False
+    pure (map slotEntry selected, Lease q selected released)
+
+release :: Lease -> STM ()
+release (Lease q selected released) = do
+    done <- STM.readTVar released
+    unless done $ do
+        mapM_ (\slot -> STM.modifyTVar' (slotReaders slot) (subtract 1)) selected
+        STM.writeTVar released True
+        signal q
