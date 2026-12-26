@@ -534,6 +534,50 @@ workerFailure = do
     Right () -> error "worker unexpectedly returned"
   assertEq "worker failure leaves P" (WSID 40) =<< atomically (readPersisted (handle service))
 
+cancelWorker :: IO ()
+cancelWorker = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  r <- newTVarIO (WSID 52)
+  gate <- newEmptyMVar
+  entered <- newEmptyMVar
+  done <- newEmptyMVar
+  let gated = fs { syncFile = \_ -> putMVar entered () >> takeMVar gate }
+  service <- newMetadata gated (Config 10000 2) (Hooks (readTVar r) (\_ -> pure ())) (pure False) c
+  let [worker] = workers service
+  tid <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either SomeException ())
+    putMVar done result
+  await "worker sync" (takeMVar entered)
+  killThread tid
+  result <- await "worker cancellation" (takeMVar done)
+  case result of Right () -> error "cancelled worker returned"; Left _ -> pure ()
+  assertEq "cancelled worker P" (WSID 40) =<< atomically (readPersisted (handle service))
+  expectMeta WorkerAlreadyRun (runWorker worker)
+
+workerReplacementFailure :: IO ()
+workerReplacementFailure = do
+  (fs,control) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  r <- newTVarIO (WSID 52)
+  count <- newTVarIO (0 :: Int)
+  done <- newEmptyMVar
+  service <- newMetadata fs (Config 10000 1) (Hooks (readTVar r) (\_ -> modifyTVar' count (+1))) (pure False) c
+  injectFault control "replaceFile" 1 (Fail OtherIOError)
+  let [worker] = workers service
+  _ <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either FSException ())
+    putMVar done result
+  result <- await "replacement failure" (takeMVar done)
+  case result of
+    Left e -> assertEq "replacement failure category" OtherIOError (fsError e)
+    Right () -> error "writer continued after replacement failure"
+  assertEq "published before compaction failure" (WSID 52) =<< atomically (readPersisted (handle service))
+  assertEq "only one publication" 1 =<< readTVarIO count
+  expectMeta WorkerAlreadyRun (runWorker worker)
+
 main :: IO ()
 main = do
   assertEq "stop takes priority" True =<< atomically (waitForTickOrStop (pure True) (pure True))
@@ -565,4 +609,6 @@ main = do
   startupFailures
   stopDuringCompaction
   workerFailure
+  cancelWorker
+  workerReplacementFailure
   putStrLn "metadata tests passed"
