@@ -7,7 +7,7 @@ library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
                    ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata
   other-modules: ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
-                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
+                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec
   hs-source-dirs: src
   build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm
   default-language: Haskell2010
@@ -37,3 +37,13 @@ test-suite metadata-tests
   default-extensions: ImportQualifiedPost
   ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module -threaded
   c-sources: cbits/fs.c
+
+test-suite wal-codec-tests
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test/wal, src
+  other-modules: ConventDB.WAL.Codec, ConventDB.WSID, ConventDB.CRC32C
+  build-depends: base, bytestring, binary
+  default-language: Haskell2010
+  default-extensions: ImportQualifiedPost
+  ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module

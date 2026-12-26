@@ -1,0 +1,35 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Control.Monad (unless)
+import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WSID (WSID (WSID))
+import Data.ByteString qualified as ByteString
+import Data.Word (Word8)
+import Numeric (readHex)
+
+hex :: String -> ByteString.ByteString
+hex [] = ByteString.empty
+hex (a : b : rest) = ByteString.cons (fromIntegral (fst (head (readHex [a, b])) :: Int) :: Word8) (hex rest)
+hex _ = error "odd hex"
+
+check :: String -> Bool -> IO ()
+check name ok = unless ok (error name)
+
+main :: IO ()
+main = do
+    let header0 = hex "4356444257414c0001000000000000000000000000000000000000000000000073823c70"
+        header42 = hex "4356444257414c00010000002a0000000000000000000000080706050403020100d78eff"
+        record = hex "21090706050403020188776655443322110300000003212e3c437fbe"
+        eof = hex "2e090706050403020169683239"
+        w = WSID 0x0102030405060709
+    check "header 0" (Codec.encodeHeader (Codec.Header 0 (WSID 0)) == header0)
+    check "header 42" (Codec.encodeHeader (Codec.Header 42 (WSID 0x0102030405060708)) == header42)
+    check "header decode" (Codec.decodeHeader 42 header42 == Right (Codec.Header 42 (WSID 0x0102030405060708)))
+    check "record" (Codec.encodeRecord w 0x1122334455667788 "\x03\x21\x2e" == Right record)
+    check "record decode" (Codec.decodeRecord record == Right (Codec.Ordinary w 0x1122334455667788 "\x03\x21\x2e", 28))
+    check "EOF" (Codec.encodeEOF w == eof && Codec.decodeRecord eof == Right (Codec.EOF w, 13))
+    check "short record" (Codec.decodeRecord (ByteString.take 27 record) == Left Codec.InvalidRecord)
+    check "empty content" (Codec.encodeRecord w 0 "" == Left Codec.InvalidLength)
+    check "filename" (Codec.parseFilename (Codec.filename 42) == Just 42 && Codec.parseFilename "000000000000002A.wal" == Nothing)
