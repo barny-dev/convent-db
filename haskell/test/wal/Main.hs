@@ -2,8 +2,10 @@
 
 module Main (main) where
 
+import Control.Concurrent.STM qualified as STM
 import Control.Monad (unless)
 import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
 import Data.Maybe (isNothing)
@@ -34,3 +36,26 @@ main = do
     check "short record" (Codec.decodeRecord (ByteString.take 27 record) == Left Codec.InvalidRecord)
     check "empty content" (Codec.encodeRecord w 0 "" == Left Codec.InvalidLength)
     check "filename" (Codec.parseFilename (Codec.filename 42) == Just 42 && isNothing (Codec.parseFilename "000000000000002A.wal"))
+    queue <- Queue.new 1 4 (WSID 0)
+    submitted <- STM.newTVarIO (WSID 0)
+    first <- Queue.submit queue 4 (const "\x01") (STM.writeTVar submitted)
+    observed <- STM.readTVarIO submitted
+    check "atomic submission hook" (first == Queue.Submitted (WSID 1) && observed == WSID 1)
+    second <- Queue.submit queue 4 (const "\x02") (const (pure ()))
+    check "reserve consumption" (second == Queue.Submitted (WSID 2))
+    waiting <- Queue.submit queue 4 (const "\x03") (const (pure ()))
+    check "reserve wait" (waiting == Queue.AwaitReserve)
+    woke <- STM.newTVarIO False
+    ready <- STM.atomically (Queue.registerCapacityWakeup queue (STM.writeTVar woke True))
+    check "registered wakeup" (not ready)
+    Queue.replenish queue
+    signalled <- STM.readTVarIO woke
+    third <- Queue.submit queue 4 (const "\x03") (const (pure ()))
+    check "replenishment wakeup" (signalled && third == Queue.Submitted (WSID 3))
+    Queue.replenish queue
+    invalid <- Queue.submit queue 4 (const "") (const (pure ()))
+    final <- STM.atomically (Queue.readAdmission queue)
+    check "invalid submission has no effect" (invalid == Queue.InvalidContent && final == WSID 3)
+    exhaustedQueue <- Queue.new 1 1 (WSID maxBound)
+    exhausted <- Queue.submit exhaustedQueue 1 (const "\x01") (const (pure ()))
+    check "WSID exhaustion" (exhausted == Queue.Exhausted)
