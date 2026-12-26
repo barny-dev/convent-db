@@ -1,5 +1,5 @@
 -- | A write sequence identifier. Allocation and overflow handling belong to WAL.
-module ConventDB.WSID (WSID(..)) where
+module ConventDB.WSID (WSID (..)) where
 
 import Data.Word (Word64)
 

@@ -6,7 +6,8 @@ Implementations are organized by language:
 
 ## Running Haskell CI
 
-The six GHC jobs run automatically on pull requests and pushes to `master`.
+The six GHC build/test jobs and the separate Haskell style job run automatically
+on pull requests and pushes to `master`.
 For a development branch without a PR, select **Actions → Haskell → Run workflow**
 and choose the branch, or use the ChatGPT GitHub connector as follows.
 
