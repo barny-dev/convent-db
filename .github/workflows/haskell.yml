@@ -11,6 +11,36 @@ permissions:
   contents: read
 
 jobs:
+  style:
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: haskell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned style tools
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/fourmolu/fourmolu/releases/download/v0.21.0.0/fourmolu-0.21.0.0-linux-x86_64.zip \
+            --output fourmolu.zip
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/ndmitchell/hlint/releases/download/v3.10/hlint-3.10-x86_64-linux.tar.gz \
+            --output hlint.tar.gz
+          sha256sum --check <<'CHECKSUMS'
+          aadf6931653df7b96f52014cf8eb4285a3e8778cd0b531499fc3ee013e1e00c7  fourmolu.zip
+          ccabc8802a58154699a3583b8dddc5ea2e6d65753a62c45c0e80088ebb16b42b  hlint.tar.gz
+          CHECKSUMS
+          unzip -q fourmolu.zip
+          tar -xzf hlint.tar.gz
+          echo "$RUNNER_TEMP/fourmolu-0.21.0.0-linux-x86_64" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/hlint-3.10" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: fourmolu --mode check src test
+      - name: Check imports and lint warnings
+        run: hlint --ignore-suggestions src test
+
   test:
     runs-on: ubuntu-26.04
     defaults:

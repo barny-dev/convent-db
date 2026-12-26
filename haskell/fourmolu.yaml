@@ -1,0 +1,8 @@
+indentation: 4
+comma-style: leading
+import-export-style: leading
+import-grouping: preserve
+record-style: aligned
+record-brace-space: true
+respectful: true
+unicode: never

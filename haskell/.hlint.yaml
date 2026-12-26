@@ -1,0 +1,61 @@
+# General rule: imports are qualified or have an explicit import list.
+# Named aliases are checked when present; HLint cannot require an alias on
+# qualified imports only while permitting the corresponding unqualified type import.
+- modules:
+  - {name: '**', importStyle: explicitOrQualified, qualifiedStyle: post}
+  - {name: Data.ByteString, as: ByteString, only: [ByteString]}
+  - {name: Data.ByteString.Char8, as: ByteString.Char8, only: [ByteString]}
+  - {name: Data.ByteString.Lazy, as: ByteString.Lazy, only: [ByteString]}
+  - {name: [Data.Map, Data.Map.Strict], as: Map, only: [Map]}
+  - {name: Data.Set, as: Set, only: [Set]}
+  - {name: Control.Concurrent.STM, as: STM, only: [STM, TVar]}
+  - {name: Control.Concurrent.MVar, as: MVar, only: [MVar]}
+  - {name: Data.IORef, as: IORef, only: [IORef]}
+  - {name: Data.Binary.Get, as: Get, only: [Get]}
+  - {name: Data.Binary.Put, as: Put, only: [Put, PutM]}
+  - {name: ConventDB.CRC32C, as: CRC32C, importStyle: qualified}
+  - name: ConventDB.FS
+    as: FS
+    only:
+      - FS
+      - Path
+      - FileName
+      - Offset
+      - Size
+      - OpenMode
+      - ReadOnly
+      - ReadWrite
+      - CreateNew
+      - OpenOrCreate
+      - FSError
+      - NotFound
+      - AlreadyExists
+      - LockUnavailable
+      - PermissionDenied
+      - StorageExhausted
+      - InvalidArgument
+      - UnsupportedOperation
+      - UnexpectedEOF
+      - OtherIOError
+      - FSException
+  - {name: ConventDB.FS.Linux, as: Linux, only: [LinuxFile]}
+  - {name: ConventDB.FS.Simulated, as: Simulated, only: [SimFile, SimControl, CrashKind, ProcessCrash, PowerLoss, Fault, Fail, CrashBefore, CrashAfter, SimCrash]}
+  - {name: ConventDB.Service, as: Service, only: [Service, Worker]}
+  - {name: ConventDB.WSID, as: WSID, only: [WSID]}
+  # These internals are also explicitly re-exported by ConventDB.Metadata.
+  - {name: ConventDB.Metadata.Codec, as: Codec}
+  - {name: ConventDB.Metadata.Runtime, as: Runtime}
+  - {name: ConventDB.Metadata.Store, as: Store}
+  - {name: ConventDB.Metadata, as: Metadata}
+  - {name: System.Directory, as: Directory}
+  - {name: System.FilePath, as: FilePath}
+
+# Qualification of a type already imported explicitly is unnecessary.
+- warn: {name: Redundant module qualifier}
+
+# Existing non-style hints are intentionally not refactored in this change.
+# Keep exemptions narrow; suggestions remain available in an advisory lint run.
+- ignore: {name: Use isJust, within: [ConventDB.FS.Linux, ConventDB.FS.Simulated]}
+- ignore: {name: Use isNothing, within: [ConventDB.FS.Linux, ConventDB.FS.Simulated]}
+- ignore: {name: Use fromMaybe, within: ConventDB.FS.Simulated}
+- ignore: {name: Functor law, within: ConventDB.Metadata.Codec}

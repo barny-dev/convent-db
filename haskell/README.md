@@ -26,3 +26,6 @@ The metadata component provides bootstrap and reclamation persistence over the
 filesystem interface. Run its separate checks with
 `cabal test metadata-tests --test-show-details=direct`. Integration work and
 future cross-component checks are recorded in `METADATA-FOLLOWUPS.md`.
+
+See [STYLE.md](STYLE.md) for Haskell formatting, module/import conventions,
+and the pinned tools to run before submitting changes.
