@@ -1,0 +1,152 @@
+{-# LANGUAGE OverloadedStrings #-}
+module Main (main) where
+
+import Control.Concurrent.STM
+import Control.Exception
+import Control.Monad (unless, forM_)
+import qualified Data.ByteString as B
+import Data.Char (digitToInt)
+import Data.Word (Word64)
+import qualified System.Directory as D
+import qualified System.FilePath as F
+import System.Posix.Process (getProcessID)
+import ConventDB.CRC32C
+import ConventDB.FS
+import ConventDB.FS.Linux
+import ConventDB.FS.Simulated
+import ConventDB.Metadata.Codec
+import ConventDB.Metadata.Store
+import ConventDB.Metadata.Runtime
+import ConventDB.WSID
+
+assertEq :: (Eq a, Show a) => String -> a -> a -> IO ()
+assertEq name a b = unless (a == b) (error (name ++ ": expected " ++ show a ++ ", got " ++ show b))
+hex :: String -> B.ByteString
+hex [] = B.empty
+hex (x:y:xs) = B.cons (fromIntegral (digitToInt x * 16 + digitToInt y)) (hex xs)
+hex _ = error "odd hex"
+right :: Show e => Either e a -> IO a
+right = either (error . show) pure
+expectFS :: FSError -> IO a -> IO ()
+expectFS expected act = do
+  result <- try (act >> pure ())
+  case result of
+    Left e -> assertEq "FS failure" expected (fsError e)
+    Right () -> error "expected FS failure"
+expectMeta :: MetadataError -> IO a -> IO ()
+expectMeta expected act = do
+  result <- try (act >> pure ())
+  case result of
+    Left e -> assertEq "metadata failure" expected e
+    Right () -> error "expected metadata failure"
+name :: String -> Path
+name s = root </> either error id (fileName s)
+
+golden :: IO ()
+golden = do
+  assertEq "CRC32C" 0xe3069283 (crc32c "123456789")
+  ident <- right (identity (B.pack [0..15]))
+  assertEq "bootstrap" (hex "43564442524f4f5401000000000102030405060708090a0b0c0d0e0f65772cd9") (encodeBootstrap ident)
+  assertEq "bootstrap decode" (Right ident) (decodeBootstrap (encodeBootstrap ident))
+  assertEq "header zero" (hex "435644425245434c00000000000000006f8d27a4") (encodeHeader (WSID 0))
+  assertEq "header forty" (hex "435644425245434c28000000000000002cec1ceb") (encodeHeader (WSID 40))
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,c47) <- right (prepareEntry c40 (WSID 47))
+  (b52,c52) <- right (prepareEntry c47 (WSID 52))
+  (b65,_) <- right (prepareEntry c52 (WSID 65))
+  assertEq "entry 47" (hex "2f00000000000000850a253a") b47
+  assertEq "entry 52" (hex "340000000000000079840a5d") b52
+  assertEq "entry 65" (hex "4100000000000000e506b71e") b65
+  assertEq "entry decode" (Just c47) (decodeEntry c40 b47)
+  assertEq "header 52" (hex "435644425245434c34000000000000002f634c0c") (encodeHeader (WSID 52))
+  c52' <- right (decodeHeader (encodeHeader (WSID 52)))
+  assertEq "replacement entry" (hex "4100000000000000d7d87bdc") (encodeEntry c52' (WSID 65))
+  assertEq "trailing bootstrap" (Left InvalidBootstrap) (decodeBootstrap (encodeBootstrap ident <> "x"))
+  assertEq "trailing header" (Left InvalidReclamationHeader) (decodeHeader (encodeHeader (WSID 0) <> "x"))
+  assertEq "identity length" (Left InvalidBootstrap) (identity "x")
+  assertEq "offset overflow" (Left OffsetOverflow) (prepareEntry (Cursor (WSID 40) 0 (maxBound - 11)) (WSID 41))
+  assertEq "regression" (Left InvalidReclamationProgress) (prepareEntry c40 (WSID 40))
+  assertEq "wraparound" (Left InvalidReclamationProgress) (prepareEntry (Cursor (WSID maxBound) 0 20) (WSID 0))
+
+common :: FS f -> IO ()
+common fs = do
+  expectFS NotFound (readBootstrap fs)
+  expectFS NotFound (inspectReclamation fs)
+  createReclamation fs
+  expectFS AlreadyExists (createReclamation fs)
+  assertEq "initial bytes" (encodeHeader (WSID 0)) =<< readEntireFile fs reclamationPath
+  ident <- right (identity (B.pack [0..15]))
+  installBootstrap fs ident
+  assertEq "identity" ident =<< readBootstrap fs
+  expectFS AlreadyExists (installBootstrap fs ident)
+  s <- inspectReclamation fs
+  assertEq "initial coverage" (WSID 0) (covered (accepted s))
+  c <- stabilize fs s
+  c40 <- forceStartup fs c (WSID 40)
+  assertEq "equal startup" c40 =<< forceStartup fs c40 (WSID 40)
+  expectMeta InvalidReclamationProgress (forceStartup fs c40 (WSID 39))
+  c47 <- forceStartup fs c40 (WSID 47)
+  c52 <- forceStartup fs c47 (WSID 52)
+  before <- readEntireFile fs reclamationPath
+  s52 <- inspectReclamation fs
+  assertEq "inspection read only" before =<< readEntireFile fs reclamationPath
+  assertEq "coverage 52" (WSID 52) (covered (accepted s52))
+  c' <- compact fs (covered c52)
+  assertEq "compaction offset" 20 (next c')
+  c65 <- forceStartup fs c' (WSID 65)
+  assertEq "post-compaction entry" (encodeHeader (WSID 52) <> hex "4100000000000000d7d87bdc") =<< readEntireFile fs reclamationPath
+  assertEq "reopened coverage" (covered c65) . covered . accepted =<< inspectReclamation fs
+
+-- A second power loss must preserve a complete process-crash survivor only
+-- when stabilization synchronized that clean prefix.
+twoCrashes :: Bool -> IO ()
+twoCrashes doStabilize = do
+  (fs,control) <- newSimulatedFS
+  withFile fs reclamationPath CreateNew $ \h -> do
+    writeAt fs h (Offset 0) (encodeHeader (WSID 40))
+    syncFile fs h
+  s <- inspectReclamation fs
+  c <- stabilize fs s
+  injectFault control "writeAt" 1 (CrashAfter ProcessCrash)
+  _ <- try (forceStartup fs c (WSID 52)) :: IO (Either SomeException Cursor)
+  restart control
+  s52 <- inspectReclamation fs
+  assertEq "surviving prefix" (WSID 52, 32, 32) (covered (accepted s52),next (accepted s52),observed s52)
+  whenTrue doStabilize (stabilize fs s52 >> pure ())
+  injectFault control "openFile" 1 (CrashBefore PowerLoss)
+  _ <- try (inspectReclamation fs) :: IO (Either SomeException Scan)
+  restart control
+  final <- inspectReclamation fs
+  assertEq "second crash" (WSID (if doStabilize then 52 else 40)) (covered (accepted final))
+  where whenTrue True action = action; whenTrue False _ = pure ()
+
+runtime :: IO ()
+runtime = do
+  (fs,_) <- newSimulatedFS
+  createReclamation fs
+  c0 <- inspectReclamation fs >>= stabilize fs
+  c40 <- forceStartup fs c0 (WSID 40)
+  p <- newTVarIO (WSID 40)
+  r <- newTVarIO (WSID 52)
+  notifications <- newTVarIO ([] :: [WSID])
+  let hooks = Hooks (readTVar r) (\w -> modifyTVar' notifications (++ [w]))
+  c52 <- persistOnce fs hooks p c40
+  assertEq "published" (WSID 52) =<< readTVarIO p
+  assertEq "one notification" [WSID 52] =<< readTVarIO notifications
+  cSame <- persistOnce fs hooks p c52
+  assertEq "idle" c52 cSame
+  atomically (writeTVar r (WSID 51))
+  expectMeta InvalidReclamationProgress (persistOnce fs hooks p c52)
+
+main :: IO ()
+main = do
+  golden
+  (fs,_) <- newSimulatedFS
+  common fs
+  pid <- getProcessID
+  temp <- D.getTemporaryDirectory
+  let dir = temp F.</> ("conventdb-metadata-" ++ show pid)
+  bracket_ (D.createDirectory dir) (D.removePathForcibly dir) $ newLinuxFS dir >>= common
+  forM_ [False, True] twoCrashes
+  runtime
+  putStrLn "metadata tests passed"

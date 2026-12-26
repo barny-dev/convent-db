@@ -4,10 +4,12 @@ version: 0.1.0.0
 build-type: Simple
 
 library
-  exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated
-  other-modules: ConventDB.FS.Linux.Native
+  exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
+                   ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata
+  other-modules: ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
+                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
   hs-source-dirs: src
-  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix
+  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm
   default-language: Haskell2010
   ghc-options: -Wall
   c-sources: cbits/fs.c
@@ -19,3 +21,16 @@ test-suite fs-tests
   build-depends: base, bytestring, directory, filepath, unix, convent-db
   default-language: Haskell2010
   ghc-options: -Wall -threaded
+
+test-suite metadata-tests
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test/metadata, src
+  other-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Linux.Native,
+                 ConventDB.FS.Simulated, ConventDB.WSID, ConventDB.CRC32C,
+                 ConventDB.Service, ConventDB.Metadata.Codec,
+                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
+  build-depends: base, bytestring, directory, filepath, containers, unix, binary, stm
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded
+  c-sources: cbits/fs.c
