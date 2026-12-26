@@ -447,6 +447,90 @@ publicationBound = do
   atomically (writeTVar p (WSID 39))
   expectMeta InvalidReclamationProgress (persistOnce fs hooks p c)
 
+invalidProgression :: IO ()
+invalidProgression = forM_ [WSID 52, WSID 51] $ \badTarget -> do
+  (fs,_) <- newSimulatedFS
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,c47) <- right (prepareEntry c40 (WSID 47))
+  (b52,c52) <- right (prepareEntry c47 (WSID 52))
+  let bad = encodeEntry c52 badTarget
+  seed fs reclamationPath (encodeHeader (WSID 40) <> b47 <> b52 <> bad <> encodeEntry c52 (WSID 65))
+  scan <- inspectReclamation fs
+  assertEq "stop at invalid progression" (WSID 52,44) (covered (accepted scan),next (accepted scan))
+  c <- stabilize fs scan
+  _ <- forceStartup fs c (WSID 65)
+  scan' <- inspectReclamation fs
+  assertEq "repaired progression" (WSID 65,56) (covered (accepted scan'),next (accepted scan'))
+
+bootstrapCrashes :: IO ()
+bootstrapCrashes = forM_ [ProcessCrash, PowerLoss] $ \kind ->
+  forM_ [("writeAt",True),("syncFile",True),("renameFile",False)] $ \(operation,after) -> do
+    (fs,control) <- newSimulatedFS
+    ident <- right (identity (B.pack [0..15]))
+    injectFault control operation 1 (if after then CrashAfter kind else CrashBefore kind)
+    result <- try (installBootstrap fs ident) :: IO (Either SomeException ())
+    case result of Right () -> error "expected bootstrap crash"; Left _ -> pure ()
+    restart control
+    expectFS NotFound (readBootstrap fs)
+    installBootstrap fs ident
+    expectFS AlreadyExists (installBootstrap fs ident)
+    assertEq "bootstrap remains original" ident =<< readBootstrap fs
+
+startupFailures :: IO ()
+startupFailures = forM_ [("writeAt",StorageExhausted),("syncFile",OtherIOError),("closeFile",OtherIOError)] $ \(operation,category) -> do
+  (fs,control) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  injectFault control operation 1 (Fail category)
+  expectFS category (forceStartup fs c (WSID 52))
+
+stopDuringCompaction :: IO ()
+stopDuringCompaction = do
+  (fs,_) <- newSimulatedFS
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,c47) <- right (prepareEntry c40 (WSID 47))
+  (b52,c52) <- right (prepareEntry c47 (WSID 52))
+  seed fs reclamationPath (encodeHeader (WSID 40) <> b47 <> b52)
+  r <- newTVarIO (WSID 52)
+  stop <- newTVarIO False
+  entered <- newEmptyMVar
+  release <- newEmptyMVar
+  done <- newEmptyMVar
+  let originalReplace = replaceFile fs
+      gated = fs { replaceFile = \a b -> putMVar entered () >> takeMVar release >> originalReplace a b }
+      hooks = Hooks (readTVar r) (\_ -> pure ())
+  service <- newMetadata gated (Config 10000 2) hooks (readTVar stop) c52
+  let [worker] = workers service
+  _ <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either SomeException ())
+    putMVar done result
+  await "compaction started" (takeMVar entered)
+  atomically (writeTVar stop True)
+  putMVar release ()
+  result <- await "compaction finishes" (takeMVar done)
+  either throwIO pure result
+  scan <- inspectReclamation fs
+  assertEq "stop allows compaction" (WSID 52,20) (covered (accepted scan),next (accepted scan))
+
+workerFailure :: IO ()
+workerFailure = do
+  (fs,control) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  r <- newTVarIO (WSID 52)
+  done <- newEmptyMVar
+  service <- newMetadata fs (Config 10000 1) (Hooks (readTVar r) (\_ -> pure ())) (pure False) c
+  injectFault control "writeAt" 1 (Fail StorageExhausted)
+  let [worker] = workers service
+  _ <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either FSException ())
+    putMVar done result
+  result <- await "worker failure" (takeMVar done)
+  case result of
+    Left e -> assertEq "worker FS failure" StorageExhausted (fsError e)
+    Right () -> error "worker unexpectedly returned"
+  assertEq "worker failure leaves P" (WSID 40) =<< atomically (readPersisted (handle service))
+
 main :: IO ()
 main = do
   golden
@@ -472,4 +556,9 @@ main = do
   invalidHeaders
   collision
   publicationBound
+  invalidProgression
+  bootstrapCrashes
+  startupFailures
+  stopDuringCompaction
+  workerFailure
   putStrLn "metadata tests passed"
