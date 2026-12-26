@@ -43,15 +43,17 @@ main = do
     check "atomic submission hook" (first == Queue.Submitted (WSID 1) && observed == WSID 1)
     second <- Queue.submit queue 4 (const "\x02") (const (pure ()))
     check "reserve consumption" (second == Queue.Submitted (WSID 2))
+    dispatched <- STM.atomically (Queue.takeDispatch queue)
+    check "dispatch cursor" (fmap Queue.entryWSID dispatched == Just (WSID 1))
     waiting <- Queue.submit queue 4 (const "\x03") (const (pure ()))
     check "reserve wait" (waiting == Queue.AwaitReserve)
-    woke <- STM.newTVarIO False
-    ready <- STM.atomically (Queue.registerCapacityWakeup queue (STM.writeTVar woke True))
+    woke <- STM.newEmptyTMVarIO
+    ready <- STM.atomically (Queue.registerCapacityWakeup queue woke)
     check "registered wakeup" (not ready)
     Queue.replenish queue
-    signalled <- STM.readTVarIO woke
+    signalled <- STM.atomically (STM.tryReadTMVar woke)
     third <- Queue.submit queue 4 (const "\x03") (const (pure ()))
-    check "replenishment wakeup" (signalled && third == Queue.Submitted (WSID 3))
+    check "replenishment wakeup" (signalled == Just () && third == Queue.Submitted (WSID 3))
     Queue.replenish queue
     invalid <- Queue.submit queue 4 (const "") (const (pure ()))
     final <- STM.atomically (Queue.readAdmission queue)
@@ -59,3 +61,6 @@ main = do
     exhaustedQueue <- Queue.new 1 1 (WSID maxBound)
     exhausted <- Queue.submit exhaustedQueue 1 (const "\x01") (const (pure ()))
     check "WSID exhaustion" (exhausted == Queue.Exhausted)
+    STM.atomically (Queue.stop queue "failed")
+    stopped <- Queue.submit queue 4 (const "\x01") (const (pure ()))
+    check "terminal failure rejects admission" (stopped == Queue.Stopped "failed")
