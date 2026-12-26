@@ -1,0 +1,19 @@
+name: Metadata focused check
+on:
+  push:
+    branches: [haskell-metadata-focused-check]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: haskell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14.2'
+          cabal-version: latest
+      - run: cabal test metadata-tests --test-show-details=direct
