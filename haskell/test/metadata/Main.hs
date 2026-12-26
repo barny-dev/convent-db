@@ -60,6 +60,7 @@ golden = do
   assertEq "entry 52" (hex "340000000000000079840a5d") b52
   assertEq "entry 65" (hex "4100000000000000e506b71e") b65
   assertEq "entry decode" (Just c47) (decodeEntry c40 b47)
+  assertEq "entry trailing bytes" Nothing (decodeEntry c40 (b47 <> "x"))
   assertEq "header 52" (hex "435644425245434c34000000000000002f634c0c") (encodeHeader (WSID 52))
   c52' <- right (decodeHeader (encodeHeader (WSID 52)))
   assertEq "replacement entry" (hex "4100000000000000d7d87bdc") (encodeEntry c52' (WSID 65))
@@ -260,6 +261,8 @@ workerTests = do
   stopping <- newTVarIO False
   signals <- newTVarIO (0 :: Int)
   let hooks = Hooks (readTVar r) (\_ -> modifyTVar' signals (+1))
+  expectMeta InvalidConfiguration (newMetadata fs (Config 0 1) hooks (readTVar stopping) c)
+  expectMeta InvalidConfiguration (newMetadata fs (Config 1 0) hooks (readTVar stopping) c)
   service <- newMetadata fs (Config 10000 4096) hooks (readTVar stopping) c
   assertEq "construction does not run" (WSID 40) =<< atomically (readPersisted (handle service))
   done <- newEmptyMVar
@@ -533,6 +536,7 @@ workerFailure = do
 
 main :: IO ()
 main = do
+  assertEq "stop takes priority" True =<< atomically (waitForTickOrStop (pure True) (pure True))
   golden
   (fs,_) <- newSimulatedFS
   common fs

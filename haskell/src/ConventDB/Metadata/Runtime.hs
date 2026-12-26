@@ -1,6 +1,6 @@
 module ConventDB.Metadata.Runtime
   ( Config(..), defaultConfig, Hooks(..), Metadata(..), newMetadata
-  , persistOnce, compactIfDue ) where
+  , persistOnce, compactIfDue, waitForTickOrStop ) where
 
 import Control.Concurrent.STM
 import Control.Exception (mask, throwIO)
@@ -60,12 +60,7 @@ newMetadata fs config hooks stopping initial = do
           writeTVar started True
         let loop c = do
               timer <- registerDelay (intervalMicros config)
-              stop <- restore $ atomically $ do
-                s <- stopping
-                if s then pure True else do
-                  tick <- readTVar timer
-                  check tick
-                  pure False
+              stop <- restore $ atomically $ waitForTickOrStop stopping (readTVar timer)
               unless stop $ do
                 c' <- persistOnce fs hooks p c
                 nowStop <- atomically stopping
@@ -74,3 +69,12 @@ newMetadata fs config hooks stopping initial = do
                   loop c''
         loop initial
   pure (Service (Metadata (readTVar p)) [Worker "metadata" run])
+
+-- Read stop first in the same transaction so simultaneous readiness stops.
+waitForTickOrStop :: STM Bool -> STM Bool -> STM Bool
+waitForTickOrStop stopping tick = do
+  stopped <- stopping
+  if stopped then pure True else do
+    ready <- tick
+    check ready
+    pure False
