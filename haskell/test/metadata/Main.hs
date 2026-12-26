@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, killThread)
 import Control.Concurrent.STM
 import Control.Exception
 import Control.Monad (unless, forM_)
@@ -9,6 +10,8 @@ import Data.Char (digitToInt)
 import qualified System.Directory as D
 import qualified System.FilePath as F
 import System.Posix.Process (getProcessID)
+import System.Timeout (timeout)
+import ConventDB.Service
 import ConventDB.CRC32C
 import ConventDB.FS
 import ConventDB.FS.Linux
@@ -191,6 +194,107 @@ appendCrashes = forM_ [ProcessCrash, PowerLoss] $ \kind ->
                    (kind == ProcessCrash && (operation == "syncFile" || after))
     assertEq "crash recovered" (WSID (if survived then 52 else 40)) (covered (accepted recovered))
 
+publicationRace :: IO ()
+publicationRace = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c40 <- inspectReclamation fs >>= stabilize fs
+  p <- newTVarIO (WSID 40)
+  r <- newTVarIO (WSID 52)
+  notices <- newTVarIO ([] :: [(WSID,WSID)])
+  entered <- newEmptyMVar
+  release <- newEmptyMVar
+  done <- newEmptyMVar
+  let originalSync = syncFile fs
+      gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> originalSync h }
+      hooks = Hooks (readTVar r) (\w -> do value <- readTVar p; modifyTVar' notices (++ [(w,value)]))
+  _ <- forkIO $ do
+    result <- try (persistOnce gated hooks p c40) :: IO (Either SomeException Cursor)
+    putMVar done result
+  takeMVar entered
+  atomically (writeTVar r (WSID 65))
+  assertEq "publication waits for sync" (WSID 40) =<< readTVarIO p
+  assertEq "no notification before sync" [] =<< readTVarIO notices
+  putMVar release ()
+  c52 <- takeMVar done >>= either throwIO pure
+  assertEq "captured publication" (WSID 52) =<< readTVarIO p
+  assertEq "callback observes commit" [(WSID 52,WSID 52)] =<< readTVarIO notices
+  c65 <- persistOnce fs hooks p c52
+  assertEq "next iteration" (WSID 65) (covered c65)
+  assertEq "two callbacks" [(WSID 52,WSID 52),(WSID 65,WSID 65)] =<< readTVarIO notices
+
+compactionCrashes :: IO ()
+compactionCrashes = forM_ [ProcessCrash, PowerLoss] $ \kind ->
+  forM_ ["openFile", "writeAt", "syncFile", "closeFile", "replaceFile"] $ \operation ->
+    forM_ [False, True] $ \after -> do
+      (fs,control) <- newSimulatedFS
+      c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+      (b47,c47) <- right (prepareEntry c40 (WSID 47))
+      (b52,_) <- right (prepareEntry c47 (WSID 52))
+      seed fs reclamationPath (encodeHeader (WSID 40) <> b47 <> b52)
+      injectFault control operation 1 (if after then CrashAfter kind else CrashBefore kind)
+      result <- try (compact fs (WSID 52)) :: IO (Either SomeException Cursor)
+      case result of Right _ -> error "expected compaction crash"; Left _ -> pure ()
+      restart control
+      scan <- inspectReclamation fs
+      assertEq "compaction crash coverage" (WSID 52) (covered (accepted scan))
+      let installed = operation == "replaceFile" && after
+      assertEq "compaction representation" (if installed then 20 else 44) (next (accepted scan))
+      c <- stabilize fs scan
+      _ <- forceStartup fs c (WSID 65)
+      bytes <- readEntireFile fs reclamationPath
+      let suffix = if installed then hex "4100000000000000d7d87bdc" else hex "4100000000000000e506b71e"
+      assertEq "compaction successor chain" suffix (B.drop (B.length bytes - 12) bytes)
+
+await :: String -> IO a -> IO a
+await label action = do
+  result <- timeout 5000000 action
+  maybe (error ("timed out: " ++ label)) pure result
+
+workerTests :: IO ()
+workerTests = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  r <- newTVarIO (WSID 52)
+  stopping <- newTVarIO False
+  signals <- newTVarIO (0 :: Int)
+  let hooks = Hooks (readTVar r) (\_ -> modifyTVar' signals (+1))
+  service <- newMetadata fs (Config 10000 4096) hooks (readTVar stopping) c
+  assertEq "construction does not run" (WSID 40) =<< atomically (readPersisted (handle service))
+  done <- newEmptyMVar
+  let [worker] = workers service
+  _ <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either SomeException ())
+    putMVar done result
+  await "timer publication" $ atomically $ readTVar signals >>= check . (==1)
+  assertEq "timer persisted" (WSID 52) =<< atomically (readPersisted (handle service))
+  atomically (writeTVar stopping True)
+  result <- await "worker stop" (takeMVar done)
+  either throwIO pure result
+  expectMeta WorkerAlreadyRun (runWorker worker)
+
+cancellation :: IO ()
+cancellation = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  p <- newTVarIO (WSID 40)
+  r <- newTVarIO (WSID 52)
+  entered <- newEmptyMVar
+  gate <- newEmptyMVar
+  done <- newEmptyMVar
+  let gated = fs { syncFile = \_ -> putMVar entered () >> takeMVar gate }
+      hooks = Hooks (readTVar r) (\_ -> pure ())
+  tid <- forkIO $ do
+    result <- try (persistOnce gated hooks p c) :: IO (Either SomeException Cursor)
+    putMVar done result
+  await "sync entered" (takeMVar entered)
+  killThread tid
+  result <- await "cancellation" (takeMVar done)
+  case result of Right _ -> error "cancelled persistence returned"; Left _ -> pure ()
+  assertEq "cancelled P" (WSID 40) =<< readTVarIO p
+
 main :: IO ()
 main = do
   golden
@@ -204,4 +308,8 @@ main = do
   runtime
   malformed
   appendCrashes
+  publicationRace
+  compactionCrashes
+  workerTests
+  cancellation
   putStrLn "metadata tests passed"
