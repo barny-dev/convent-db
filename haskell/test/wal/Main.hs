@@ -3,8 +3,14 @@
 module Main (main) where
 
 import Control.Concurrent.STM qualified as STM
+import Control.Exception (SomeException)
+import Control.Exception qualified as Exception
 import Control.Monad (unless)
+import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
+import ConventDB.FS qualified as FS
+import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
@@ -83,3 +89,31 @@ main = do
     STM.atomically (Queue.release lease)
     popped <- STM.atomically (Queue.popThrough reclaimQueue covered)
     check "release permits reclamation" (popped == Just (WSID 3))
+    (fs, _) <- Simulated.newSimulatedFS
+    let fileName = either error id (FS.fileName "executor.wal")
+        path = FS.root FS.</> fileName
+    file <- FS.openFile fs path CreateNew
+    FS.closeFile fs file
+    sharedFailure <- STM.newTVarIO Nothing
+    (executor, assignment) <- STM.atomically (FileExecutor.new 1 sharedFailure path)
+    progress <- STM.atomically (FileExecutor.submitWrite executor (Offset 0) "bytes")
+    STM.atomically (FileExecutor.finish executor)
+    rejected <- Exception.try (STM.atomically (FileExecutor.submitWrite executor (Offset 5) "later")) :: IO (Either SomeException (STM.TVar FileExecutor.WriteProgress))
+    check "finish rejects even with full queue" (either (const True) (const False) rejected)
+    FileExecutor.runAssignment fs assignment
+    result <- STM.atomically (FileExecutor.awaitProgress executor progress)
+    check "write sync completes" (case result of FileExecutor.Synced -> True; _ -> False)
+    closed <- STM.atomically (FileExecutor.awaitClosed executor)
+    check "executor closes" (either (const False) (const True) closed)
+    bytes <- FS.readEntireFile fs path
+    check "executor wrote bytes" (bytes == "bytes")
+    (failingFS, control) <- Simulated.newSimulatedFS
+    failingFile <- FS.openFile failingFS path CreateNew
+    FS.closeFile failingFS failingFile
+    failedState <- STM.newTVarIO Nothing
+    (failingExecutor, failingAssignment) <- STM.atomically (FileExecutor.new 1 failedState path)
+    failingProgress <- STM.atomically (FileExecutor.submitWrite failingExecutor (Offset 0) "bytes")
+    Simulated.injectFault control "syncFile" 1 (Simulated.Fail FS.OtherIOError)
+    failedRun <- Exception.try (FileExecutor.runAssignment failingFS failingAssignment) :: IO (Either SomeException ())
+    failedWait <- Exception.try (STM.atomically (FileExecutor.awaitProgress failingExecutor failingProgress)) :: IO (Either SomeException FileExecutor.WriteProgress)
+    check "failed sync wakes waiters" (either (const True) (const False) failedRun && either (const True) (const False) failedWait)
