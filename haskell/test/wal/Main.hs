@@ -13,6 +13,7 @@ import ConventDB.FS qualified as FS
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Service qualified as Service
 import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WAL.Completion qualified as Completion
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue qualified as Queue
@@ -150,3 +151,21 @@ main = do
     check "pool workers joined" (maybe False (all (either (const False) (const True))) joined)
     poolHeader <- FS.readEntireFile poolFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0)))
     check "prepared file header" (poolHeader == header0)
+    completionFailure <- STM.newTVarIO Nothing
+    completion <- Completion.new 2 (WSID 0) completionFailure
+    (firstExecutor, _) <- STM.atomically (FileExecutor.new 1 completionFailure path)
+    (secondExecutor, _) <- STM.atomically (FileExecutor.new 1 completionFailure path)
+    firstProgress <- STM.newTVarIO FileExecutor.Queued
+    secondProgress <- STM.newTVarIO FileExecutor.Synced
+    STM.atomically $ do
+        Completion.register completion firstExecutor firstProgress (Just (WSID 1))
+        Completion.register completion secondExecutor secondProgress (Just (WSID 2))
+    blocked <- STM.atomically ((Completion.advanceOne completion >> pure False) `STM.orElse` pure True)
+    before <- STM.atomically (Completion.readDurable completion)
+    check "later sync cannot advance durable prefix" (blocked && before == WSID 0)
+    STM.atomically (STM.writeTVar firstProgress FileExecutor.Synced)
+    _ <- STM.atomically (Completion.advanceOne completion)
+    middle <- STM.atomically (Completion.readDurable completion)
+    _ <- STM.atomically (Completion.advanceOne completion)
+    after <- STM.atomically (Completion.readDurable completion)
+    check "ordered completion publishes captured WSIDs" (middle == WSID 1 && after == WSID 2)
