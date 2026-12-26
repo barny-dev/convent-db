@@ -3,7 +3,7 @@ module Main (main) where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, killThread)
 import Control.Concurrent.STM
-import Control.Exception
+import Control.Exception hiding (handle)
 import Control.Monad (unless, forM_)
 import qualified Data.ByteString as B
 import Data.Char (digitToInt)
@@ -295,6 +295,90 @@ cancellation = do
   case result of Right _ -> error "cancelled persistence returned"; Left _ -> pure ()
   assertEq "cancelled P" (WSID 40) =<< readTVarIO p
 
+failures :: IO ()
+failures = do
+  forM_ [("writeAt",StorageExhausted),("syncFile",OtherIOError),("closeFile",OtherIOError)] $ \(operation,category) -> do
+    (fs,control) <- newSimulatedFS
+    seed fs reclamationPath (encodeHeader (WSID 40))
+    c <- inspectReclamation fs >>= stabilize fs
+    p <- newTVarIO (WSID 40)
+    r <- newTVarIO (WSID 52)
+    count <- newTVarIO (0 :: Int)
+    let hooks = Hooks (readTVar r) (\_ -> modifyTVar' count (+1))
+    injectFault control operation 1 (Fail category)
+    expectFS category (persistOnce fs hooks p c)
+    assertEq "failure does not publish" (WSID 40) =<< readTVarIO p
+    assertEq "failure does not notify" 0 =<< readTVarIO count
+  (fs,control) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  scan <- inspectReclamation fs
+  withFile fs reclamationPath ReadWrite $ \h -> writeAt fs h (Offset 20) "x"
+  expectMeta UnexpectedReclamationLength (stabilize fs scan)
+  expectMeta UnexpectedReclamationLength (forceStartup fs (accepted scan) (WSID 52))
+  injectFault control "syncFile" 1 (Fail OtherIOError)
+  scan' <- inspectReclamation fs
+  expectFS OtherIOError (stabilize fs scan')
+
+idleCompaction :: IO ()
+idleCompaction = do
+  (fs,_) <- newSimulatedFS
+  c40 <- right (decodeHeader (encodeHeader (WSID 40)))
+  (b47,c47) <- right (prepareEntry c40 (WSID 47))
+  (b52,c52) <- right (prepareEntry c47 (WSID 52))
+  seed fs reclamationPath (encodeHeader (WSID 40) <> b47 <> b52)
+  p <- newTVarIO (WSID 52)
+  r <- newTVarIO (WSID 65)
+  count <- newTVarIO (0 :: Int)
+  let _hooks = Hooks (readTVar r) (\_ -> modifyTVar' count (+1))
+  c <- compactIfDue fs (Config 1000 2) p c52
+  assertEq "compaction retains published P" (WSID 52,20) (covered c,next c)
+  assertEq "compaction does not notify" 0 =<< readTVarIO count
+  assertEq "new header" (encodeHeader (WSID 52)) =<< readEntireFile fs reclamationPath
+
+stopDuringAppend :: IO ()
+stopDuringAppend = do
+  (fs,_) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c <- inspectReclamation fs >>= stabilize fs
+  r <- newTVarIO (WSID 52)
+  stopping <- newTVarIO False
+  count <- newTVarIO (0 :: Int)
+  entered <- newEmptyMVar
+  release <- newEmptyMVar
+  done <- newEmptyMVar
+  let originalSync = syncFile fs
+      gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> originalSync h }
+      hooks = Hooks (readTVar r) (\_ -> modifyTVar' count (+1))
+  service <- newMetadata gated (Config 10000 1) hooks (readTVar stopping) c
+  let [worker] = workers service
+  _ <- forkIO $ do
+    result <- try (runWorker worker) :: IO (Either SomeException ())
+    putMVar done result
+  await "append entered" (takeMVar entered)
+  atomically (writeTVar stopping True)
+  putMVar release ()
+  result <- await "worker final publication" (takeMVar done)
+  either throwIO pure result
+  assertEq "stop allows publication" (WSID 52) =<< atomically (readPersisted (handle service))
+  assertEq "stop allows one notification" 1 =<< readTVarIO count
+  scan <- inspectReclamation fs
+  assertEq "stop skips compaction" 32 (next (accepted scan))
+
+replacementFailure :: IO ()
+replacementFailure = do
+  (fs,control) <- newSimulatedFS
+  seed fs reclamationPath (encodeHeader (WSID 40))
+  c40 <- inspectReclamation fs >>= stabilize fs
+  p <- newTVarIO (WSID 40)
+  r <- newTVarIO (WSID 52)
+  notices <- newTVarIO (0 :: Int)
+  let hooks = Hooks (readTVar r) (\_ -> modifyTVar' notices (+1))
+  c52 <- persistOnce fs hooks p c40
+  injectFault control "replaceFile" 1 (Fail OtherIOError)
+  expectFS OtherIOError (compactIfDue fs (Config 1 1) p c52)
+  assertEq "failed compaction retains P" (WSID 52) =<< readTVarIO p
+  assertEq "failed compaction does not notify" 1 =<< readTVarIO notices
+
 main :: IO ()
 main = do
   golden
@@ -312,4 +396,8 @@ main = do
   compactionCrashes
   workerTests
   cancellation
+  failures
+  idleCompaction
+  stopDuringAppend
+  replacementFailure
   putStrLn "metadata tests passed"
