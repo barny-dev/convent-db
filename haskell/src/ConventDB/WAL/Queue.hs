@@ -11,6 +11,9 @@ module ConventDB.WAL.Queue
     , takeDispatch
     , markReadDurable
     , coveredThrough
+    , readReclaimed
+    , publishReclaimed
+    , awaitReclamationWork
     , popThrough
     , Lease
     , acquireRange
@@ -65,6 +68,8 @@ data Queue = Queue
     , reserve :: !(TVar [Block])
     , wakeups :: !(TVar [STM.TMVar ()])
     , failure :: !(TVar (Maybe String))
+    , reclaimed :: !(TVar WSID)
+    , reclaimSignal :: !(STM.TMVar ())
     }
 
 data SubmitResult = Submitted !WSID | AtCapacity | AwaitReserve | Exhausted | InvalidContent | Stopped !String
@@ -92,7 +97,8 @@ new size bound initial
         blocks <- STM.newTVarIO [spare]
         waiting <- STM.newTVarIO []
         failed <- STM.newTVarIO Nothing
-        pure (Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed)
+        r <- STM.newTVarIO initial
+        Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed r <$> STM.newEmptyTMVarIO
 
 readAdmission :: Queue -> STM WSID
 readAdmission = STM.readTVar . admission
@@ -240,6 +246,7 @@ markReadDurable q suid upper = do
                         STM.writeTVar (slotCovered slot) True
                     go (n - 1) (Position block (index + 1))
     go size start
+    signalReclamation q
 
 -- | Find the contiguous covered prefix, independent of persisted metadata.
 coveredThrough :: Queue -> WSID -> STM WSID
@@ -262,10 +269,12 @@ coveredThrough q base = do
 {- | Reclaim covered dispatched entries through the supplied frontier.
 Active range leases prevent their slots from being popped.
 -}
-popThrough :: Queue -> WSID -> STM (Maybe WSID)
-popThrough q upper = go Nothing
+popThrough :: Queue -> STM (Maybe WSID)
+popThrough q = do
+    upper <- STM.readTVar (reclaimed q)
+    go upper Nothing
   where
-    go lastPopped = do
+    go upper lastPopped = do
         size <- STM.readTVar (count q)
         if size == 0
             then pure lastPopped
@@ -294,7 +303,7 @@ popThrough q upper = go Nothing
                                 STM.writeTVar (popPosition q) (Position block (index + 1))
                                 STM.writeTVar (count q) (size - 1)
                                 signal q
-                                go (Just wsid)
+                                go upper (Just wsid)
 
 -- | A lease pins all selected slots until released.
 data Lease = Lease !Queue ![Slot] !(TVar Bool)
@@ -302,8 +311,10 @@ data Lease = Lease !Queue ![Slot] !(TVar Bool)
 acquireRange :: Queue -> Word64 -> WSID -> WSID -> STM ([Entry], Lease)
 acquireRange q suid lower upper = do
     size <- STM.readTVar (count q)
+    frontier <- STM.readTVar (reclaimed q)
     start <- STM.readTVar (popPosition q)
-    let go 0 _ selected = pure (reverse selected)
+    let effectiveLower = max lower frontier
+        go 0 _ selected = pure (reverse selected)
         go n pos selected = do
             (block, index) <- resolve q pos
             value <- STM.readTVar (slots block ! index)
@@ -311,7 +322,7 @@ acquireRange q suid lower upper = do
                 Nothing -> STM.retry
                 Just slot -> do
                     let entry = slotEntry slot
-                    if entrySUID entry == suid && entryWSID entry > lower && entryWSID entry <= upper
+                    if entrySUID entry == suid && entryWSID entry > effectiveLower && entryWSID entry <= upper
                         then do
                             STM.modifyTVar' (slotReaders slot) (+ 1)
                             go (n - 1) (Position block (index + 1)) (slot : selected)
@@ -327,3 +338,31 @@ release (Lease q selected released) = do
         mapM_ (\slot -> STM.modifyTVar' (slotReaders slot) (subtract 1)) selected
         STM.writeTVar released True
         signal q
+        signalReclamation q
+
+-- | Reclamation publication and retrieval snapshots share this transaction.
+readReclaimed :: Queue -> STM WSID
+readReclaimed = STM.readTVar . reclaimed
+
+publishReclaimed :: Queue -> WSID -> STM ()
+publishReclaimed q target = do
+    previous <- STM.readTVar (reclaimed q)
+    eligible <- coveredThrough q previous
+    if target < previous || target > eligible
+        then STM.throwSTM (userError "invalid WAL reclamation frontier")
+        else do
+            STM.writeTVar (reclaimed q) target
+            signalReclamation q
+
+signalReclamation :: Queue -> STM ()
+signalReclamation q = do
+    _ <- STM.tryPutTMVar (reclaimSignal q) ()
+    pure ()
+
+-- | A dedicated maintenance action consumes coalesced cleanup signals.
+awaitReclamationWork :: Queue -> STM ()
+awaitReclamationWork q = do
+    failed <- STM.readTVar (failure q)
+    case failed of
+        Just e -> STM.throwSTM (userError e)
+        Nothing -> STM.takeTMVar (reclaimSignal q)
