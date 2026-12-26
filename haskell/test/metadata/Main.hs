@@ -247,7 +247,7 @@ publicationRace = do
   release <- newEmptyMVar
   done <- newEmptyMVar
   let originalSync = syncFile fs
-      gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> originalSync h }
+      gated = fs { syncFile = \h -> putMVar entered () >> await "publication release" (takeMVar release) >> originalSync h }
       hooks = Hooks (readTVar r) (\w -> do value <- readTVar p; modifyTVar' notices (++ [(w,value)]))
   _ <- forkIO $ do
     result <- try (persistOnce gated hooks p c40) :: IO (Either SomeException Cursor)
@@ -478,7 +478,7 @@ publicationBound = do
   release <- newEmptyMVar
   done <- newEmptyMVar
   let original = syncFile fs
-      gated = fs { syncFile = \h -> putMVar entered () >> takeMVar release >> original h }
+      gated = fs { syncFile = \h -> putMVar entered () >> await "bound release" (takeMVar release) >> original h }
       hooks = Hooks (readTVar r) (\_ -> modifyTVar' notices (+1))
   _ <- forkIO $ do
     result <- try (persistOnce gated hooks p c) :: IO (Either MetadataError Cursor)
