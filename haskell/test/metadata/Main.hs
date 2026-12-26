@@ -410,6 +410,9 @@ invalidHeaders = do
       versioned = versionPrefix <> le32 checksum
   assertEq "unsupported version" (Left (UnsupportedDatabaseVersion 2)) (decodeBootstrap versioned)
   assertEq "bad bootstrap CRC" (Left InvalidBootstrap) (decodeBootstrap (B.take 31 good <> B.singleton 0))
+  let badMagicPrefix = "X" <> B.take 27 (B.drop 1 good)
+  assertEq "wrong bootstrap magic" (Left InvalidBootstrap)
+    (decodeBootstrap (badMagicPrefix <> le32 (crc32c badMagicPrefix)))
 
 collision :: IO ()
 collision = do
@@ -478,6 +481,19 @@ bootstrapCrashes = forM_ [ProcessCrash, PowerLoss] $ \kind ->
     installBootstrap fs ident
     expectFS AlreadyExists (installBootstrap fs ident)
     assertEq "bootstrap remains original" ident =<< readBootstrap fs
+
+bootstrapInstalledCrash :: IO ()
+bootstrapInstalledCrash = forM_ [ProcessCrash, PowerLoss] $ \kind -> do
+  (fs,control) <- newSimulatedFS
+  ident <- right (identity (B.pack [0..15]))
+  injectFault control "renameFile" 1 (CrashAfter kind)
+  result <- try (installBootstrap fs ident) :: IO (Either SomeException ())
+  case result of Right () -> error "expected lost installation acknowledgment"; Left _ -> pure ()
+  restart control
+  assertEq "installed bootstrap survives" ident =<< readBootstrap fs
+  other <- right (identity (B.replicate 16 255))
+  expectFS AlreadyExists (installBootstrap fs other)
+  assertEq "installed bootstrap not overwritten" ident =<< readBootstrap fs
 
 startupFailures :: IO ()
 startupFailures = forM_ [("writeAt",StorageExhausted),("syncFile",OtherIOError),("closeFile",OtherIOError)] $ \(operation,category) -> do
@@ -606,6 +622,7 @@ main = do
   publicationBound
   invalidProgression
   bootstrapCrashes
+  bootstrapInstalledCrash
   startupFailures
   stopDuringCompaction
   workerFailure
