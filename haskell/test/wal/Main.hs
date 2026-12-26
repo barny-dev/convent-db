@@ -14,6 +14,7 @@ import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Service qualified as Service
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.Completion qualified as Completion
+import ConventDB.WAL.Dispatch qualified as Dispatch
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue qualified as Queue
@@ -169,3 +170,31 @@ main = do
     _ <- STM.atomically (Completion.advanceOne completion)
     after <- STM.atomically (Completion.readDurable completion)
     check "ordered completion publishes captured WSIDs" (middle == WSID 1 && after == WSID 2)
+    (dispatchFS, _) <- Simulated.newSimulatedFS
+    dispatchFailure <- STM.newTVarIO Nothing
+    staged <- Queue.new 2 8 (WSID 0)
+    poolService <- FilePool.new dispatchFS FS.root 0 1 4 dispatchFailure
+    ordering <- Completion.new 4 (WSID 0) dispatchFailure
+    dispatchService <- Dispatch.new staged (Service.handle poolService) ordering (Dispatch.Config 3 1000000 64) (WSID 0) dispatchFailure
+    let allWorkers = Service.workers poolService ++ Service.workers dispatchService
+    workerJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            allWorkers
+    _ <- Queue.submit staged 1 (const "\x01") (const (pure ()))
+    _ <- Queue.submit staged 1 (const "\x02") (const (pure ()))
+    _ <- Queue.submit staged 1 (const "\x03") (const (pure ()))
+    STM.atomically (Dispatch.requestStop (Service.handle dispatchService))
+    shutdown <- Timeout.timeout 5000000 (STM.atomically (Dispatch.awaitStopped (Service.handle dispatchService)))
+    check "dispatch drains and stops" (case shutdown of Just () -> True; Nothing -> False)
+    durable <- STM.atomically (Completion.readDurable ordering)
+    check "dispatch publishes durable prefix" (durable == WSID 3)
+    joinedWorkers <- Timeout.timeout 5000000 (mapM MVar.takeMVar workerJoins)
+    check "dispatch workers joined" (maybe False (all (either (const False) (const True))) joinedWorkers)
+    firstFile <- FS.readEntireFile dispatchFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0)))
+    secondFile <- FS.readEntireFile dispatchFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 1)))
+    check "rollover seals first file" (ByteString.length firstFile == 101 && ByteString.length secondFile == 62)

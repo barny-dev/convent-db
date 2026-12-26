@@ -7,7 +7,7 @@ library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
                    ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata
   other-modules: ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
-                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.Completion
+                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch
   hs-source-dirs: src
   build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm, array
   default-language: Haskell2010
@@ -42,7 +42,7 @@ test-suite wal-codec-tests
   type: exitcode-stdio-1.0
   main-is: Main.hs
   hs-source-dirs: test/wal, src
-  other-modules: ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.Completion, ConventDB.WSID, ConventDB.CRC32C,
+  other-modules: ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WSID, ConventDB.CRC32C,
                  ConventDB.FS, ConventDB.FS.Simulated, ConventDB.Service
   build-depends: base, bytestring, binary, stm, array, containers
   default-language: Haskell2010

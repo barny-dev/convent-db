@@ -19,6 +19,7 @@ module ConventDB.WAL.Queue
     , acquireRange
     , release
     , stop
+    , closeAdmissions
     ) where
 
 import Control.Concurrent.STM (STM, TVar)
@@ -33,12 +34,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Maybe (isJust)
 import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 
 -- The immutable frame is fully evaluated before publication.
 data Entry = Entry
     { entryWSID :: !WSID
     , entrySUID :: !Word64
     , entryFrame :: !ByteString
+    , entryAdmittedAt :: !Word64
     }
     deriving (Eq, Show)
 
@@ -70,9 +73,10 @@ data Queue = Queue
     , failure :: !(TVar (Maybe String))
     , reclaimed :: !(TVar WSID)
     , reclaimSignal :: !(STM.TMVar ())
+    , admissionsClosed :: !(TVar Bool)
     }
 
-data SubmitResult = Submitted !WSID | AtCapacity | AwaitReserve | Exhausted | InvalidContent | Stopped !String
+data SubmitResult = Submitted !WSID | AtCapacity | AwaitReserve | Exhausted | InvalidContent | Closed | Stopped !String
     deriving (Eq, Show)
 
 newBlock :: Int -> IO Block
@@ -98,7 +102,8 @@ new size bound initial
         waiting <- STM.newTVarIO []
         failed <- STM.newTVarIO Nothing
         r <- STM.newTVarIO initial
-        Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed r <$> STM.newEmptyTMVarIO
+        signalVar <- STM.newEmptyTMVarIO
+        Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed r signalVar <$> STM.newTVarIO False
 
 readAdmission :: Queue -> STM WSID
 readAdmission = STM.readTVar . admission
@@ -112,6 +117,7 @@ submit q suid build hook = Exception.mask_ loop
     loop = do
         choice <- STM.atomically $ do
             failed <- STM.readTVar (failure q)
+            closed <- STM.readTVar (admissionsClosed q)
             current@(WSID w) <- STM.readTVar (admission q)
             n <- STM.readTVar (count q)
             Position _ offset <- STM.readTVar (submission q)
@@ -119,24 +125,27 @@ submit q suid build hook = Exception.mask_ loop
             pure $ case failed of
                 Just reason -> Left (Stopped reason)
                 Nothing
+                    | closed -> Left Closed
                     | n >= capacity q -> Left AtCapacity
                     | offset == blockSize q && null available -> Left AwaitReserve
                     | w == maxBound -> Left Exhausted
                     | otherwise -> Right (current, WSID (w + 1))
         case choice of
             Left reason -> pure reason
-            Right (previous, candidate) ->
+            Right (previous, candidate) -> do
+                timestamp <- getMonotonicTimeNSec
                 case Codec.encodeRecord candidate suid (build candidate) of
                     Left _ -> pure InvalidContent
                     Right frame -> do
                         _ <- Exception.evaluate (ByteString.length frame)
                         committed <- STM.atomically $ do
                             failed <- STM.readTVar (failure q)
+                            closed <- STM.readTVar (admissionsClosed q)
                             current <- STM.readTVar (admission q)
                             n <- STM.readTVar (count q)
                             Position block offset <- STM.readTVar (submission q)
                             available <- STM.readTVar (reserve q)
-                            if isJust failed || current /= previous || n >= capacity q || (offset == blockSize q && null available)
+                            if isJust failed || closed || current /= previous || n >= capacity q || (offset == blockSize q && null available)
                                 then pure False
                                 else do
                                     (target, index) <-
@@ -151,7 +160,7 @@ submit q suid build hook = Exception.mask_ loop
                                     covered <- STM.newTVar False
                                     dispatched <- STM.newTVar False
                                     readers <- STM.newTVar 0
-                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame) covered dispatched readers))
+                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame timestamp) covered dispatched readers))
                                     STM.writeTVar (submission q) (Position target (index + 1))
                                     STM.writeTVar (count q) (n + 1)
                                     STM.modifyTVar' (pending q) (+ 1)
@@ -174,10 +183,11 @@ Returns True if the caller should schedule itself immediately.
 registerCapacityWakeup :: Queue -> STM.TMVar () -> STM Bool
 registerCapacityWakeup q wake = do
     failed <- STM.readTVar (failure q)
+    closed <- STM.readTVar (admissionsClosed q)
     n <- STM.readTVar (count q)
     Position _ offset <- STM.readTVar (submission q)
     blocks <- STM.readTVar (reserve q)
-    if isJust failed || n < capacity q && (offset < blockSize q || not (null blocks))
+    if isJust failed || closed || n < capacity q && (offset < blockSize q || not (null blocks))
         then pure True
         else STM.modifyTVar' (wakeups q) (wake :) >> pure False
 
@@ -366,3 +376,9 @@ awaitReclamationWork q = do
     case failed of
         Just e -> STM.throwSTM (userError e)
         Nothing -> STM.takeTMVar (reclaimSignal q)
+
+-- | Graceful shutdown closes admission without discarding staged entries.
+closeAdmissions :: Queue -> STM ()
+closeAdmissions q = do
+    STM.writeTVar (admissionsClosed q) True
+    signal q
