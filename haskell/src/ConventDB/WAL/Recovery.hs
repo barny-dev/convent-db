@@ -8,6 +8,9 @@ module ConventDB.WAL.Recovery
     , replaySpan
     , Startup (..)
     , prepareStartup
+    , AppendTarget (..)
+    , appendTarget
+    , finishStartup
     ) where
 
 import Control.Exception (Exception)
@@ -24,6 +27,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as ByteString.Lazy
 import Data.List (sortOn)
+import Data.Set qualified as Set
 import Data.Word (Word32, Word64, Word8)
 
 data RecoveredRecord = RecoveredRecord !WSID !Word64 !ByteString deriving (Eq, Show)
@@ -42,6 +46,7 @@ data RecoveryError
     = UnsupportedWALVersion !Word64 !Word32
     | UnknownOperation !WSID !Word64 !Word8
     | EmptyRecoveredContent !WSID !Word64
+    | FileIndexExhausted
     deriving (Eq, Show)
 instance Exception RecoveryError
 
@@ -177,3 +182,35 @@ prepareStartup fs directory = do
     pure (Startup cursor frontier records files survivors)
   where
     atOrBelow bound (RecoveredRecord wsid _ _) = wsid <= bound
+
+{- | Where the first post-replay write must continue. A surviving unsealed
+file keeps its original header and validated structural end.
+-}
+data AppendTarget
+    = ResumeFile !Word64 !Word64 !WSID
+    | NewFile !Word64 !WSID
+    deriving (Eq, Show)
+
+appendTarget :: Startup -> Either RecoveryError AppendTarget
+appendTarget startup =
+    case reverse (startupSurvivors startup) of
+        [] -> Right (NewFile 0 (startupDurability startup))
+        file : _
+            | not (sealed file) -> Right (ResumeFile (scannedIndex file) (validEnd file) (startupDurability startup))
+            | scannedIndex file == maxBound -> Left FileIndexExhausted
+            | otherwise -> Right (NewFile (scannedIndex file + 1) (startupDurability startup))
+
+{- | Apply in global WSID order. The second callback returns only once every
+affected SU is read-durable; metadata advances only after that barrier.
+No metadata worker or ordinary admissions may run concurrently with startup.
+-}
+finishStartup :: FS f -> Startup -> (RecoveredRecord -> IO ()) -> ([Word64] -> IO ()) -> IO Cursor
+finishStartup fs startup apply awaitUnits = do
+    let records = startupRecords startup
+        affected = Set.toAscList (Set.fromList [suid | RecoveredRecord _ suid _ <- records])
+    mapM_ apply records
+    unless (null records) (awaitUnits affected)
+    cursor <- Metadata.forceStartup fs (startupCursor startup) (startupDurability startup)
+    unless (Metadata.cursorCovered cursor == startupDurability startup) $
+        Exception.throwIO (userError "WAL startup persistence did not reach recovered durability")
+    pure cursor

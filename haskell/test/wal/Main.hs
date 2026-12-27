@@ -244,3 +244,26 @@ main = do
     check "startup excludes successor before prefix retirement" (Recovery.startupDurability resumed == WSID 1 && null remaining)
     resumedAgain <- Recovery.prepareStartup startupFS walDirectory
     check "startup cleanup is repeatable" (Recovery.startupDurability resumedAgain == WSID 1 && null (Recovery.startupRecords resumedAgain))
+    (barrierFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation barrierFS
+    FS.createDirectory barrierFS walDirectory
+    barrierFile <- FS.openFile barrierFS (walPath 0) CreateNew
+    let Right otherRecord = Codec.encodeRecord (WSID 2) 8 "\x02"
+    FS.writeAt barrierFS barrierFile (Offset 0) (header0 <> ordinary <> otherRecord)
+    FS.closeFile barrierFS barrierFile
+    barrierStartup <- Recovery.prepareStartup barrierFS walDirectory
+    check "recovery retains append position" (Recovery.appendTarget barrierStartup == Right (Recovery.ResumeFile 0 88 (WSID 2)))
+    seen <- STM.newTQueueIO
+    barrierEntered <- MVar.newEmptyMVar
+    permit <- MVar.newEmptyMVar
+    finished <- MVar.newEmptyMVar
+    _ <- forkFinally (Recovery.finishStartup barrierFS barrierStartup (STM.atomically . STM.writeTQueue seen) (\units -> MVar.putMVar barrierEntered units >> MVar.takeMVar permit)) (MVar.putMVar finished)
+    entered <- Timeout.timeout 5000000 (MVar.takeMVar barrierEntered)
+    units <- maybe (error "startup barrier timed out") pure entered
+    oldCursor <- Metadata.inspectReclamation barrierFS
+    applied <- STM.atomically ((,) <$> STM.readTQueue seen <*> STM.readTQueue seen)
+    check "global replay barrier precedes metadata" (units == [7, 8] && Metadata.scanCovered oldCursor == WSID 0 && applied == (Recovery.RecoveredRecord (WSID 1) 7 "\x01", Recovery.RecoveredRecord (WSID 2) 8 "\x02"))
+    MVar.putMVar permit ()
+    done <- Timeout.timeout 5000000 (MVar.takeMVar finished)
+    result <- maybe (error "startup completion timed out") pure done
+    check "startup forces captured durability" (either (const False) ((== WSID 2) . Metadata.cursorCovered) result)
