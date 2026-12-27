@@ -170,6 +170,7 @@ prepareStartup fs directory = do
         (prefix, survivors) = span covered files
     -- This reserved absent name establishes the directory durability barrier.
     FS.removeFile fs (path ".wal-recovery-sync")
+    FS.removeFile fs (path ".wal-recycle.tmp")
     mapM_ (FS.removeFile fs . filePath) (reverse (excluded discovery))
     case reverse files of
         [] -> pure ()

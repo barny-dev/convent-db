@@ -8,6 +8,12 @@ module ConventDB.WAL.FilePool
     , requestFile
     , activateNext
     , stop
+    , setReclaimable
+    , setPersisted
+    , finishSealing
+    , confirmSeal
+    , registerRecoveredSealed
+    , awaitRetired
     ) where
 
 import Control.Concurrent.STM (STM, TVar)
@@ -15,7 +21,7 @@ import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
 import Control.Monad (when)
-import ConventDB.FS (FS, Offset (Offset), Path)
+import ConventDB.FS (FS, Offset (Offset), Path, Size (Size))
 import ConventDB.FS qualified as FS
 import ConventDB.Service (Service (Service), Worker (Worker))
 import ConventDB.WAL.Codec qualified as Codec
@@ -23,13 +29,16 @@ import ConventDB.WAL.FileExecutor (FileExecutor, WriteProgress)
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.Queue (FileRef)
 import ConventDB.WAL.Queue qualified as Queue
-import ConventDB.WSID (WSID)
+import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
 import Data.Word (Word64)
 import Numeric.Natural (Natural)
 
 data Prepared = Prepared !Word64 !Path
+
+data Tracked = Tracked !Word64 !Path !FileRef !(Maybe FileExecutor) !(TVar (Maybe (WSID, Bool)))
+data Maintenance = Provision !Word64 | Retire !Tracked !(Maybe Word64)
 
 data FilePool = FilePool
     { prepared :: !(TVar [Prepared])
@@ -40,6 +49,9 @@ data FilePool = FilePool
     , ending :: !(TVar Bool)
     , sharedFailure :: !(TVar (Maybe SomeException))
     , jobBound :: !Natural
+    , retained :: !(TVar [Tracked])
+    , reclaimable :: !(TVar WSID)
+    , persisted :: !(TVar WSID)
     }
 
 data WriteFile = WriteFile
@@ -48,6 +60,7 @@ data WriteFile = WriteFile
     , headerProgress :: !(TVar WriteProgress)
     , nextOffset :: !Offset
     , fileRef :: !FileRef
+    , sealState :: !(TVar (Maybe (WSID, Bool)))
     }
 
 new :: FS f -> Path -> Word64 -> Int -> Natural -> TVar (Maybe SomeException) -> IO (Service FilePool)
@@ -63,7 +76,10 @@ newWithNext fs directory first reserveCount bound failure
         wanted <- STM.newTVarIO False
         queue <- STM.newTQueueIO
         stopped <- STM.newTVarIO False
-        let pool = FilePool files index reserveCount wanted queue stopped failure bound
+        retainedFiles <- STM.newTVarIO []
+        q <- STM.newTVarIO (WSID 0)
+        p <- STM.newTVarIO (WSID 0)
+        let pool = FilePool files index reserveCount wanted queue stopped failure bound retainedFiles q p
         pure $
             Service
                 pool
@@ -95,11 +111,13 @@ activateNext pool predecessor = do
         Prepared index path : rest -> do
             (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
             ref <- Queue.newFileRef path 0
+            seal <- STM.newTVar Nothing
+            STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
             let header = Codec.encodeHeader (Codec.Header index predecessor)
             progress <- FileExecutor.submitWrite executor (Offset 0) header
             STM.writeTVar (prepared pool) rest
             STM.writeTQueue (assignments pool) assignment
-            pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))) ref)
+            pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))) ref seal)
 
 stop :: FilePool -> STM ()
 stop pool = STM.writeTVar (ending pool) True
@@ -138,41 +156,75 @@ maintenance fs directory pool = do
             Exception.throwIO (e :: SomeException)
         Right () -> pure ()
   where
+    filePath index = directory FS.</> either error id (FS.fileName (Codec.filename index))
+    temp = directory FS.</> either error id (FS.fileName ".wal-recycle.tmp")
     loop = do
-        next <- STM.atomically $ do
+        action <- STM.atomically $ do
             checkFailure pool
             stopped <- STM.readTVar (ending pool)
-            if stopped
-                then pure Nothing
-                else do
-                    files <- STM.readTVar (prepared pool)
-                    wanted <- STM.readTVar (requested pool)
-                    index <- STM.readTVar (nextIndex pool)
-                    case index of
-                        Nothing -> do
-                            STM.check wanted
-                            STM.throwSTM (userError "WAL file index exhausted")
-                        Just i -> do
-                            STM.check (wanted || length files < reserveTarget pool)
-                            pure (Just i)
-        case next of
+            if stopped then pure Nothing else Just <$> (retire `STM.orElse` provision)
+        case action of
             Nothing -> pure ()
-            Just index -> do
-                let name = either error id (FS.fileName (Codec.filename index))
-                    path = directory FS.</> name
-                result <- Exception.try $ Exception.mask $ \restore -> do
+            Just (Provision index) -> do
+                let path = filePath index
+                Exception.mask $ \restore -> do
                     file <- FS.openFile fs path FS.CreateNew
                     restore (FS.syncFile fs file) `Exception.finally` FS.closeFile fs file
-                case result of
-                    Left e -> do
-                        STM.atomically $ STM.writeTVar (sharedFailure pool) (Just e)
-                        Exception.throwIO (e :: SomeException)
-                    Right () -> do
-                        STM.atomically $ do
-                            STM.modifyTVar' (prepared pool) (++ [Prepared index path])
-                            STM.writeTVar (nextIndex pool) (if index == maxBound then Nothing else Just (index + 1))
-                            STM.writeTVar (requested pool) False
-                        loop
+                    STM.atomically $ do
+                        STM.modifyTVar' (prepared pool) (++ [Prepared index path])
+                        STM.writeTVar (nextIndex pool) (successor index)
+                        STM.writeTVar (requested pool) False
+                loop
+            Just (Retire (Tracked _ path _ _ _) destination) -> do
+                case destination of
+                    Nothing -> FS.removeFile fs path
+                    Just index -> do
+                        FS.renameFile fs path temp
+                        FS.withFile fs temp FS.ReadWrite $ \file -> do
+                            FS.setFileSize fs file (Size 0)
+                            FS.syncFile fs file
+                        FS.renameFile fs temp (filePath index)
+                STM.atomically $ do
+                    current <- STM.readTVar (retained pool)
+                    case current of
+                        [] -> STM.throwSTM (userError "WAL retirement lost its oldest file")
+                        _ : rest -> STM.writeTVar (retained pool) rest
+                    case destination of
+                        Nothing -> pure ()
+                        Just index -> do
+                            STM.modifyTVar' (prepared pool) (++ [Prepared index (filePath index)])
+                            STM.writeTVar (nextIndex pool) (successor index)
+                loop
+    successor index = if index == maxBound then Nothing else Just (index + 1)
+    provision = do
+        files <- STM.readTVar (prepared pool)
+        wanted <- STM.readTVar (requested pool)
+        index <- STM.readTVar (nextIndex pool)
+        case index of
+            Nothing -> do
+                STM.check wanted
+                STM.throwSTM (userError "WAL file index exhausted")
+            Just i -> do
+                STM.check (wanted || length files < reserveTarget pool)
+                pure (Provision i)
+    retire = do
+        files <- STM.readTVar (retained pool)
+        case files of
+            [] -> STM.retry
+            file@(Tracked _ _ ref executor seal) : _ -> do
+                state <- STM.readTVar seal
+                q <- STM.readTVar (reclaimable pool)
+                p <- STM.readTVar (persisted pool)
+                readers <- STM.readTVar (Queue.fileReaders ref)
+                closed <- maybe (pure True) FileExecutor.isClosed executor
+                case state of
+                    Just (lastWSID, True) -> STM.check (lastWSID < q && lastWSID <= p && readers == 0 && closed)
+                    _ -> STM.retry
+                STM.writeTVar (Queue.fileRetiring ref) True
+                preparedFiles <- STM.readTVar (prepared pool)
+                next <- STM.readTVar (nextIndex pool)
+                let destination = if length preparedFiles < reserveTarget pool then next else Nothing
+                pure (Retire file destination)
 
 {- | Attach a fresh executor to a validated and stabilized unsealed tail.
 The header is already durable and must not be rewritten.
@@ -186,5 +238,49 @@ resumeTail pool path index offset = do
     (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
     progress <- STM.newTVar FileExecutor.Synced
     ref <- Queue.newFileRef path offset
+    seal <- STM.newTVar Nothing
+    STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
     STM.writeTQueue (assignments pool) assignment
-    pure (WriteFile index executor progress (Offset offset) ref)
+    pure (WriteFile index executor progress (Offset offset) ref seal)
+
+-- | Publish independent runtime reclamation eligibility and persisted coverage.
+setReclaimable :: FilePool -> WSID -> STM ()
+setReclaimable pool target = do
+    old <- STM.readTVar (reclaimable pool)
+    when (target < old) (STM.throwSTM (userError "WAL reclaimability decreased"))
+    STM.writeTVar (reclaimable pool) target
+
+setPersisted :: FilePool -> WSID -> STM ()
+setPersisted pool target = do
+    old <- STM.readTVar (persisted pool)
+    when (target < old) (STM.throwSTM (userError "WAL persisted frontier decreased"))
+    STM.writeTVar (persisted pool) target
+
+finishSealing :: WriteFile -> WSID -> STM ()
+finishSealing file lastWSID = do
+    state <- STM.readTVar (sealState file)
+    case state of
+        Nothing -> STM.writeTVar (sealState file) (Just (lastWSID, False))
+        Just _ -> STM.throwSTM (userError "WAL file already sealing")
+    FileExecutor.finish (fileExecutor file)
+
+confirmSeal :: WriteFile -> STM ()
+confirmSeal file = do
+    state <- STM.readTVar (sealState file)
+    case state of
+        Just (lastWSID, False) -> STM.writeTVar (sealState file) (Just (lastWSID, True))
+        _ -> STM.throwSTM (userError "invalid WAL seal completion")
+
+-- | Install a validated, closed and synchronized recovered sealed file.
+registerRecoveredSealed :: FilePool -> Path -> Word64 -> Word64 -> WSID -> STM ()
+registerRecoveredSealed pool path index coverage lastWSID = do
+    ref <- Queue.newFileRef path coverage
+    state <- STM.newTVar (Just (lastWSID, True))
+    STM.modifyTVar' (retained pool) (++ [Tracked index path ref Nothing state])
+
+-- | Wait until a tracked index has completed durable retirement.
+awaitRetired :: FilePool -> Word64 -> STM ()
+awaitRetired pool index = do
+    checkFailure pool
+    files <- STM.readTVar (retained pool)
+    STM.check (all (\(Tracked i _ _ _ _) -> i /= index) files)

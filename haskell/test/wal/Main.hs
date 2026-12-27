@@ -236,7 +236,7 @@ main = do
     FS.writeAt startupFS b (Offset 0) (Codec.encodeHeader (Codec.Header 1 (WSID 1)) <> nextRecord)
     FS.syncFile startupFS b
     FS.closeFile startupFS b
-    Simulated.injectFault startupControl "removeFile" 2 (Simulated.CrashAfter Simulated.PowerLoss)
+    Simulated.injectFault startupControl "removeFile" 3 (Simulated.CrashAfter Simulated.PowerLoss)
     interrupted <- Exception.try (Recovery.prepareStartup startupFS walDirectory) :: IO (Either SomeException Recovery.Startup)
     check "startup cleanup interrupted" (either (const True) (const False) interrupted)
     Simulated.restart startupControl
@@ -345,3 +345,80 @@ main = do
     check "facade shutdown" (case facadeShutdown of Just () -> True; Nothing -> False)
     facadeJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar facadeJoins)
     check "facade workers joined" (maybe False (all (either (const False) (const True))) facadeJoined)
+    (retireFS, _) <- Simulated.newSimulatedFS
+    retireFailure <- STM.newTVarIO Nothing
+    retireService <- FilePool.new retireFS FS.root 0 0 4 retireFailure
+    let retirePool = Service.handle retireService
+    retireJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers retireService)
+    let createSealed predecessor lastWSID = do
+            STM.atomically (FilePool.requestFile retirePool)
+            file <- STM.atomically (FilePool.activateNext retirePool predecessor)
+            progress <- STM.atomically $ do
+                p <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset 36) (Codec.encodeEOF lastWSID)
+                FilePool.finishSealing file lastWSID
+                pure p
+            _ <- STM.atomically (FileExecutor.awaitProgress (FilePool.fileExecutor file) progress)
+            _ <- STM.atomically (FileExecutor.awaitClosed (FilePool.fileExecutor file))
+            STM.atomically (FilePool.confirmSeal file)
+            pure file
+    oldest <- createSealed (WSID 0) (WSID 1)
+    _ <- createSealed (WSID 1) (WSID 2)
+    STM.atomically (FilePool.setReclaimable retirePool (WSID 1))
+    equalityBlocked <- STM.atomically ((FilePool.awaitRetired retirePool 0 >> pure False) `STM.orElse` pure True)
+    check "strict Q equality blocks retirement" equalityBlocked
+    STM.atomically (FilePool.setReclaimable retirePool (WSID 3))
+    persistedBlocked <- STM.atomically ((FilePool.awaitRetired retirePool 0 >> pure False) `STM.orElse` pure True)
+    check "persisted frontier blocks retirement" persistedBlocked
+    STM.atomically $ do
+        STM.modifyTVar' (Queue.fileReaders (FilePool.fileRef oldest)) (+ 1)
+        FilePool.setPersisted retirePool (WSID 2)
+    oldestBlocked <- STM.atomically ((FilePool.awaitRetired retirePool 0 >> pure False) `STM.orElse` pure True)
+    laterBlocked <- STM.atomically ((FilePool.awaitRetired retirePool 1 >> pure False) `STM.orElse` pure True)
+    check "reader blocks oldest and later retirement" (oldestBlocked && laterBlocked)
+    STM.atomically (STM.modifyTVar' (Queue.fileReaders (FilePool.fileRef oldest)) (subtract 1))
+    retired <- Timeout.timeout 5000000 (STM.atomically (FilePool.awaitRetired retirePool 0 >> FilePool.awaitRetired retirePool 1))
+    check "oldest-first retirement completes after release" (case retired of Just () -> True; Nothing -> False)
+    STM.atomically (FilePool.stop retirePool)
+    retireJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar retireJoins)
+    check "retirement workers joined" (maybe False (all (either (const False) (const True))) retireJoined)
+    (recycleFS, _) <- Simulated.newSimulatedFS
+    let recycledOldPath = FS.root FS.</> either error id (FS.fileName (Codec.filename 0))
+        recycledNewPath = FS.root FS.</> either error id (FS.fileName (Codec.filename 1))
+    recycledOld <- FS.openFile recycleFS recycledOldPath CreateNew
+    FS.writeAt recycleFS recycledOld (Offset 0) "old stale payload"
+    FS.syncFile recycleFS recycledOld
+    FS.closeFile recycleFS recycledOld
+    recycleFailure <- STM.newTVarIO Nothing
+    recycleService <- FilePool.new recycleFS FS.root 1 1 4 recycleFailure
+    let recyclePool = Service.handle recycleService
+    STM.atomically $ do
+        FilePool.registerRecoveredSealed recyclePool recycledOldPath 0 17 (WSID 1)
+        FilePool.setReclaimable recyclePool (WSID 2)
+        FilePool.setPersisted recyclePool (WSID 1)
+    recycleJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers recycleService)
+    recycled <- Timeout.timeout 5000000 (STM.atomically (FilePool.awaitRetired recyclePool 0))
+    check "eligible oldest is recycled" (case recycled of Just () -> True; Nothing -> False)
+    emptyRecycled <- FS.readEntireFile recycleFS recycledNewPath
+    check "recycled file is empty" (ByteString.null emptyRecycled)
+    freshFile <- STM.atomically (FilePool.activateNext recyclePool (WSID 1))
+    STM.atomically (FileExecutor.finish (FilePool.fileExecutor freshFile))
+    _ <- STM.atomically (FileExecutor.awaitClosed (FilePool.fileExecutor freshFile))
+    freshBytes <- FS.readEntireFile recycleFS recycledNewPath
+    check "recycled header cannot revive stale data" (freshBytes == Codec.encodeHeader (Codec.Header 1 (WSID 1)))
+    STM.atomically (FilePool.stop recyclePool)
+    recycleJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar recycleJoins)
+    check "recycling workers joined" (maybe False (all (either (const False) (const True))) recycleJoined)

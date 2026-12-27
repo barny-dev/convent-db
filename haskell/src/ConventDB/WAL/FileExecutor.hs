@@ -8,6 +8,7 @@ module ConventDB.WAL.FileExecutor
     , finish
     , awaitProgress
     , awaitClosed
+    , isClosed
     , runAssignment
     ) where
 
@@ -140,3 +141,12 @@ runAssignment fs (Assignment path executor) = Exception.mask $ \restore -> do
                         STM.atomically (STM.writeTVar progress (WriteFailed e))
                         Exception.throwIO e
                     Right () -> loop file
+
+-- | Nonblocking close state for lifecycle maintenance.
+isClosed :: FileExecutor -> STM Bool
+isClosed executor = do
+    result <- STM.tryReadTMVar (closed executor)
+    case result of
+        Nothing -> pure False
+        Just (Left e) -> STM.throwSTM e
+        Just (Right ()) -> pure True

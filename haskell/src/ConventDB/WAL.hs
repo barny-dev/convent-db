@@ -39,6 +39,7 @@ import ConventDB.WAL.Completion (Completion)
 import ConventDB.WAL.Completion qualified as Completion
 import ConventDB.WAL.Dispatch (Dispatch)
 import ConventDB.WAL.Dispatch qualified as Dispatch
+import ConventDB.WAL.FilePool (FilePool)
 import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue (Queue)
 import ConventDB.WAL.Queue qualified as Queue
@@ -68,6 +69,7 @@ defaultConfig = Config 256 65536 64 1000 (16 * 1024 * 1024) 1 8 8 Metadata.defau
 data WAL = WAL
     { staging :: !Queue
     , ordering :: !Completion
+    , filePool :: !FilePool
     , dispatch :: !Dispatch
     , metadata :: !Metadata.Metadata
     , stopping :: !(TVar Bool)
@@ -108,16 +110,27 @@ start fs directory config apply awaitUnits = do
     c <- Completion.new (maxInFlight config) frontier failed
     poolService <- FilePool.newWithNext fs directory nextIndex (preparedFiles config) (executorJobs config) failed
     let pool = Service.handle poolService
+        filePath index = directory FS.</> either error id (FS.fileName (Codec.filename index))
+    STM.atomically $ do
+        FilePool.setReclaimable pool frontier
+        FilePool.setPersisted pool frontier
+        mapM_
+            ( \file -> case (Recovery.sealed file, reverse (Recovery.scannedRecords file)) of
+                (True, Recovery.RecoveredRecord lastWSID _ _ : _) ->
+                    FilePool.registerRecoveredSealed pool (filePath (Recovery.scannedIndex file)) (Recovery.scannedIndex file) (Recovery.validEnd file) lastWSID
+                _ -> pure ()
+            )
+            (Recovery.startupSurvivors startup)
     tailFile <- case tailInfo of
         Nothing -> pure Nothing
         Just (index, offset) -> do
             let name = either error id (FS.fileName (Codec.filename index))
             Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset)
     dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
-    let hooks = Metadata.Hooks (Queue.readReclaimed q) (const (Queue.signalReclamation q))
+    let hooks = Metadata.Hooks (Queue.readReclaimed q) (\wsid -> FilePool.setPersisted pool wsid >> Queue.signalReclamation q)
     metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor
     let readBytes path offset len = FS.withFile fs path FS.ReadOnly $ \file -> FS.readExactlyAt fs file (Offset offset) len
-        wal = WAL q c (Service.handle dispatchService) (Service.handle metadataService) stopped failed readBytes
+        wal = WAL q c pool (Service.handle dispatchService) (Service.handle metadataService) stopped failed readBytes
         workers = Service.workers dispatchService ++ Service.workers poolService ++ Service.workers metadataService
     pure (Service wal (map (supervise wal) workers))
 
@@ -165,6 +178,7 @@ reportReadDurable wal suid upper = do
     Queue.markReadDurable (staging wal) suid upper
     old <- Queue.readReclaimed (staging wal)
     eligible <- Queue.coveredThrough (staging wal) old
+    FilePool.setReclaimable (filePool wal) eligible
     Queue.publishReclaimed (staging wal) eligible
     _ <- Queue.popThrough (staging wal)
     pure ()

@@ -154,9 +154,10 @@ startDispatch d active predecessor = case active of
             Exception.throwIO (userError "WAL seal range overflow")
         STM.atomically $ do
             progress <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset offset) bytes
-            Completion.registerWith (completion d) (FilePool.fileExecutor file) progress Nothing $
+            Completion.registerWith (completion d) (FilePool.fileExecutor file) progress Nothing $ do
                 STM.writeTVar (Queue.fileCoverage (FilePool.fileRef file)) (offset + fromIntegral (ByteString.length bytes))
-            FileExecutor.finish (FilePool.fileExecutor file)
+                FilePool.confirmSeal file
+            FilePool.finishSealing file predecessor
         dispatchLoop d Nothing predecessor
     _ -> dispatchLoop d active predecessor
 
@@ -206,9 +207,10 @@ dispatchEntries d active predecessor entries = do
         Completion.registerWith (completion d) (FilePool.fileExecutor file) progress (Just lastWSID) $ do
             STM.writeTVar (Queue.fileCoverage ref) coveredEnd
             Queue.releaseDurable (queue d) lastWSID
+            when seal (FilePool.confirmSeal file)
         Queue.commitDispatchThrough (queue d) lastWSID
         Queue.assignLocations (queue d) locations
-        when seal (FileExecutor.finish (FilePool.fileExecutor file))
+        when seal (FilePool.finishSealing file lastWSID)
     let next = if seal then Nothing else Just (file, end)
     dispatchEntries d next lastWSID rest
 
