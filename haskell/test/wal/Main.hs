@@ -7,7 +7,7 @@ import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
@@ -745,3 +745,80 @@ main = do
     check "retrieval race WAL stopped" (case raceStopped of Just () -> True; Nothing -> False)
     raceJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar raceJoins)
     check "retrieval race workers joined" (maybe False (all (either (const False) (const True))) raceJoined)
+    (cancelReadFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation cancelReadFS
+    FS.createDirectory cancelReadFS walDirectory
+    cancelReadEntered <- MVar.newEmptyMVar
+    cancelReadGate <- MVar.newEmptyMVar
+    cancelRetired <- MVar.newEmptyMVar
+    let cancelRead file offset len = do
+            when (offset == Offset 36 && len == 26) (MVar.putMVar cancelReadEntered () >> MVar.takeMVar cancelReadGate)
+            FS.readAt cancelReadFS file offset len
+        cancelRemove filePath = do
+            FS.removeFile cancelReadFS filePath
+            when (filePath == walPath 0) (MVar.putMVar cancelRetired ())
+        cancelBackend = cancelReadFS {FS.readAt = cancelRead, FS.removeFile = cancelRemove}
+    cancelService <- WAL.start cancelBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
+    let cancelWAL = Service.handle cancelService
+    cancelJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers cancelService)
+    _ <- WAL.submit cancelWAL 1 (const "\x01") (const (pure ()))
+    _ <- WAL.submit cancelWAL 1 (const "\x02") (const (pure ()))
+    cancelReadDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable cancelWAL (WSID 2)))
+    check "cancellation race setup durable" (case cancelReadDurable of Just () -> True; Nothing -> False)
+    cancelledReadResult <- MVar.newEmptyMVar
+    blockedReader <- forkFinally (WAL.acquireRange cancelWAL 1 (WSID 0) (WSID 1)) (MVar.putMVar cancelledReadResult)
+    blockedRead <- Timeout.timeout 5000000 (MVar.takeMVar cancelReadEntered)
+    check "reader reached gated disk read" (case blockedRead of Just () -> True; Nothing -> False)
+    killThread blockedReader
+    readerCancelled <- Timeout.timeout 5000000 (MVar.takeMVar cancelledReadResult)
+    check "reader cancellation completes" (case readerCancelled of Just (Left _) -> True; _ -> False)
+    STM.atomically (WAL.reportReadDurable cancelWAL 1 (WSID 2))
+    cancelPersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted cancelWAL >>= STM.check . (>= WSID 2)))
+    cancelRetirement <- Timeout.timeout 5000000 (MVar.takeMVar cancelRetired)
+    check "cancelled reader releases file protection" (case (cancelPersisted, cancelRetirement) of (Just (), Just ()) -> True; _ -> False)
+    STM.atomically (WAL.requestStop cancelWAL)
+    cancelStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped cancelWAL))
+    check "reader cancellation leaves WAL usable" (case cancelStopped of Just () -> True; Nothing -> False)
+    cancelJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar cancelJoins)
+    check "reader cancellation workers joined" (maybe False (all (either (const False) (const True))) cancelJoined)
+    let cleanupFaults =
+            [ ("removeFile", 3, Simulated.CrashBefore Simulated.PowerLoss)
+            , ("removeFile", 3, Simulated.CrashAfter Simulated.PowerLoss)
+            , ("setFileSize", 1, Simulated.CrashBefore Simulated.PowerLoss)
+            , ("setFileSize", 1, Simulated.CrashAfter Simulated.PowerLoss)
+            , ("syncFile", 2, Simulated.CrashBefore Simulated.PowerLoss)
+            , ("syncFile", 2, Simulated.CrashAfter Simulated.PowerLoss)
+            , ("removeFile", 4, Simulated.CrashBefore Simulated.PowerLoss)
+            , ("removeFile", 4, Simulated.CrashAfter Simulated.PowerLoss)
+            ]
+    forM_ cleanupFaults $ \(operation, occurrence, injected) -> do
+        (faultFS, faultControl) <- Simulated.newSimulatedFS
+        Metadata.createReclamation faultFS
+        faultScan <- Metadata.inspectReclamation faultFS
+        faultCursor <- Metadata.stabilize faultFS faultScan
+        _ <- Metadata.forceStartup faultFS faultCursor (WSID 1)
+        FS.createDirectory faultFS walDirectory
+        faultA <- FS.openFile faultFS (walPath 0) CreateNew
+        FS.writeAt faultFS faultA (Offset 0) (header0 <> ordinary <> ByteString.take 10 nextRecord)
+        FS.syncFile faultFS faultA
+        FS.closeFile faultFS faultA
+        faultB <- FS.openFile faultFS (walPath 1) CreateNew
+        FS.writeAt faultFS faultB (Offset 0) (Codec.encodeHeader (Codec.Header 1 (WSID 1)) <> nextRecord)
+        FS.syncFile faultFS faultB
+        FS.closeFile faultFS faultB
+        Simulated.injectFault faultControl operation occurrence injected
+        faulted <- Exception.try (Recovery.prepareStartup faultFS walDirectory) :: IO (Either SomeException Recovery.Startup)
+        check "cleanup fault was injected" (either (const True) (const False) faulted)
+        Simulated.restart faultControl
+        recovered <- Recovery.prepareStartup faultFS walDirectory
+        namesAfter <- FS.listDirectory faultFS walDirectory
+        check "cleanup restart never promotes rejected successor" (Recovery.startupDurability recovered == WSID 1 && null namesAfter)
+        repeated <- Recovery.prepareStartup faultFS walDirectory
+        check "cleanup restart remains stable" (Recovery.startupDurability repeated == WSID 1 && null (Recovery.startupRecords repeated))
