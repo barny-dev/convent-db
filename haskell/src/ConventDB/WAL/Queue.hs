@@ -15,6 +15,7 @@ module ConventDB.WAL.Queue
     , commitDispatchThrough
     , FileRef (..)
     , newFileRef
+    , newFileRefAt
     , assignLocations
     , releaseDurable
     , EntrySource (..)
@@ -39,6 +40,7 @@ import Control.Exception qualified as Exception
 import Control.Monad (unless, when)
 import ConventDB.FS (Path)
 import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WAL.FileProgress qualified as FileProgress
 import ConventDB.WSID (WSID (WSID))
 import Data.Array (Array, (!))
 import Data.Array qualified as Array
@@ -73,10 +75,16 @@ data FileRef = FileRef
     , fileCoverage :: !(TVar Word64)
     , fileReaders :: !(TVar Int)
     , fileRetiring :: !(TVar Bool)
+    , fileProgress :: !FileProgress.Progress
     }
 
 newFileRef :: Path -> Word64 -> STM FileRef
-newFileRef path coverage = FileRef path <$> STM.newTVar coverage <*> STM.newTVar 0 <*> STM.newTVar False
+newFileRef path coverage = newFileRefAt path coverage (WSID 0)
+
+newFileRefAt :: Path -> Word64 -> WSID -> STM FileRef
+newFileRefAt path coverage frontier = do
+    progress <- FileProgress.new coverage frontier (if coverage == 0 then FileProgress.InFlight else FileProgress.Synced) Nothing
+    FileRef path <$> STM.newTVar coverage <*> STM.newTVar 0 <*> STM.newTVar False <*> pure progress
 
 data EntrySource = MemorySource !Entry | DiskSource !Entry !FileRef !Word64 !Int
 

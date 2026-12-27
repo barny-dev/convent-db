@@ -22,6 +22,7 @@ import ConventDB.WAL.FileExecutor (FileExecutor)
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool (FilePool, WriteFile)
 import ConventDB.WAL.FilePool qualified as FilePool
+import ConventDB.WAL.FileProgress qualified as FileProgress
 import ConventDB.WAL.Queue (Entry, Queue)
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID)
@@ -154,7 +155,9 @@ startDispatch d active predecessor = case active of
         when (toInteger offset + toInteger (ByteString.length bytes) > toInteger (maxBound :: Word64)) $
             Exception.throwIO (userError "WAL seal range overflow")
         STM.atomically $ do
-            progress <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset offset) bytes
+            let registry = Queue.fileProgress (FilePool.fileRef file)
+            FileProgress.register registry offset (fromIntegral (ByteString.length bytes)) Nothing FileProgress.Seal
+            progress <- FileExecutor.submitWriteWith (FilePool.fileExecutor file) (Offset offset) bytes (FileProgress.written registry offset) (FileProgress.synced registry offset)
             Completion.registerWith (completion d) (FilePool.fileExecutor file) progress Nothing $ do
                 STM.writeTVar (Queue.fileCoverage (FilePool.fileRef file)) (offset + fromIntegral (ByteString.length bytes))
                 FilePool.confirmSeal file
@@ -205,7 +208,13 @@ dispatchEntries d active predecessor entries = do
         locations = zipWith (\entry position -> (Queue.entryWSID entry, ref, position, ByteString.length (Queue.entryFrame entry))) selected offsets
         coveredEnd = offset + fromInteger total
     STM.atomically $ do
-        progress <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset offset) bytes
+        let registry = Queue.fileProgress ref
+            recordLength = end - offset
+            markWritten = FileProgress.written registry offset >> when seal (FileProgress.written registry end)
+            markSynced = FileProgress.synced registry offset >> when seal (FileProgress.synced registry end)
+        FileProgress.registerRange registry offset recordLength (Just (Queue.entryWSID (head selected), lastWSID)) FileProgress.Records
+        when seal (FileProgress.register registry end (fromIntegral (ByteString.length (Codec.encodeEOF lastWSID))) Nothing FileProgress.Seal)
+        progress <- FileExecutor.submitWriteWith (FilePool.fileExecutor file) (Offset offset) bytes markWritten markSynced
         Completion.registerWith (completion d) (FilePool.fileExecutor file) progress (Just lastWSID) $ do
             STM.writeTVar (Queue.fileCoverage ref) coveredEnd
             Queue.releaseDurable (queue d) lastWSID

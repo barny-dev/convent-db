@@ -280,7 +280,7 @@ main = do
     check "startup forces captured durability" (either (const False) ((== WSID 2) . Metadata.cursorCovered) result)
     resumedFailure <- STM.newTVarIO Nothing
     resumedPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 resumedFailure
-    resumedFile <- STM.atomically (FilePool.resumeTail (Service.handle resumedPool) (walPath 0) 0 88)
+    resumedFile <- STM.atomically (FilePool.resumeTail (Service.handle resumedPool) (walPath 0) 0 88 (WSID 2))
     resumedQueue <- Queue.new 2 4 (WSID 2)
     resumedCompletion <- Completion.new 4 (WSID 2) resumedFailure
     resumedDispatch <- Dispatch.newRecovered resumedQueue (Service.handle resumedPool) resumedCompletion (Dispatch.Config 1 1000000 1024) (WSID 2) (Just resumedFile) resumedFailure
@@ -305,7 +305,7 @@ main = do
     _ <- Recovery.finishStartup barrierFS secondStartup (const (pure ())) (const (pure ()))
     sealFailure <- STM.newTVarIO Nothing
     sealPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 sealFailure
-    sealFile <- STM.atomically (FilePool.resumeTail (Service.handle sealPool) (walPath 0) 0 114)
+    sealFile <- STM.atomically (FilePool.resumeTail (Service.handle sealPool) (walPath 0) 0 114 (WSID 3))
     sealQueue <- Queue.new 2 4 (WSID 3)
     sealCompletion <- Completion.new 4 (WSID 3) sealFailure
     sealDispatch <- Dispatch.newRecovered sealQueue (Service.handle sealPool) sealCompletion (Dispatch.Config 1 1000000 64) (WSID 3) (Just sealFile) sealFailure
@@ -913,3 +913,31 @@ main = do
     STM.atomically (FileProgress.synced progressRegistry 62)
     sealSynced <- STM.atomically (FileProgress.snapshot progressRegistry)
     check "file seal has distinct written and durable states" (FileProgress.sealPhase sealWritten == Just FileProgress.Written && FileProgress.sealPhase sealSynced == Just FileProgress.Synced && FileProgress.durablePosition sealSynced == 75)
+    (progressFS, _) <- Simulated.newSimulatedFS
+    progressFile <- FS.openFile progressFS path CreateNew
+    FS.closeFile progressFS progressFile
+    progressSyncEntered <- MVar.newEmptyMVar
+    progressSyncRelease <- MVar.newEmptyMVar
+    let progressBackend = progressFS {FS.syncFile = \file -> MVar.putMVar progressSyncEntered () >> MVar.takeMVar progressSyncRelease >> FS.syncFile progressFS file}
+    progressFailure <- STM.newTVarIO Nothing
+    (progressExecutor, progressAssignment) <- STM.atomically (FileExecutor.new 1 progressFailure path)
+    liveRegistry <- STM.atomically (FileProgress.new 36 (WSID 0) FileProgress.Synced Nothing)
+    STM.atomically $ do
+        FileProgress.register liveRegistry 36 26 (Just (WSID 1)) FileProgress.Records
+        _ <- FileExecutor.submitWriteWith progressExecutor (Offset 36) ordinary (FileProgress.written liveRegistry 36) (FileProgress.synced liveRegistry 36)
+        FileExecutor.finish progressExecutor
+    progressDone <- MVar.newEmptyMVar
+    _ <- forkFinally (FileExecutor.runAssignment progressBackend progressAssignment) (MVar.putMVar progressDone)
+    progressEntered <- Timeout.timeout 5000000 (MVar.takeMVar progressSyncEntered)
+    liveWritten <- STM.atomically (FileProgress.snapshot liveRegistry)
+    check "executor publishes written before sync" (case progressEntered of Just () -> FileProgress.writtenPosition liveWritten == 62 && FileProgress.durablePosition liveWritten == 36; Nothing -> False)
+    MVar.putMVar progressSyncRelease ()
+    progressFinished <- Timeout.timeout 5000000 (MVar.takeMVar progressDone)
+    liveSynced <- STM.atomically (FileProgress.snapshot liveRegistry)
+    check "executor publishes durable progress after sync" (case progressFinished of Just (Right ()) -> FileProgress.durablePosition liveSynced == 62 && FileProgress.durableWSID liveSynced == WSID 1; _ -> False)
+    headerRegistry <- STM.atomically (FileProgress.new 0 (WSID 0) FileProgress.InFlight Nothing)
+    STM.atomically (FileProgress.register headerRegistry 0 36 Nothing FileProgress.Header >> FileProgress.written headerRegistry 0)
+    headerWritten <- STM.atomically (FileProgress.snapshot headerRegistry)
+    STM.atomically (FileProgress.synced headerRegistry 0)
+    headerSynced <- STM.atomically (FileProgress.snapshot headerRegistry)
+    check "header progress distinguishes write and sync" (FileProgress.headerPhase headerWritten == FileProgress.Written && FileProgress.durablePosition headerWritten == 0 && FileProgress.headerPhase headerSynced == FileProgress.Synced && FileProgress.durablePosition headerSynced == 36)

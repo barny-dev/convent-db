@@ -28,6 +28,7 @@ import ConventDB.Service (Service (Service), Worker (Worker))
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.FileExecutor (FileExecutor, WriteProgress)
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
+import ConventDB.WAL.FileProgress qualified as FileProgress
 import ConventDB.WAL.Queue (FileRef)
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID (WSID))
@@ -113,11 +114,12 @@ activateNext pool predecessor = do
         [] -> STM.retry
         Prepared index path : rest -> do
             (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
-            ref <- Queue.newFileRef path 0
+            ref <- Queue.newFileRefAt path 0 predecessor
             seal <- STM.newTVar Nothing
             STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
             let header = Codec.encodeHeader (Codec.Header index predecessor)
-            progress <- FileExecutor.submitWrite executor (Offset 0) header
+            FileProgress.register (Queue.fileProgress ref) 0 (fromIntegral (ByteString.length header)) Nothing FileProgress.Header
+            progress <- FileExecutor.submitWriteWith executor (Offset 0) header (FileProgress.written (Queue.fileProgress ref) 0) (FileProgress.synced (Queue.fileProgress ref) 0)
             STM.writeTVar (prepared pool) rest
             STM.writeTQueue (assignments pool) assignment
             pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))) ref seal)
@@ -241,15 +243,15 @@ maintenance fs directory pool = do
 {- | Attach a fresh executor to a validated and stabilized unsealed tail.
 The header is already durable and must not be rewritten.
 -}
-resumeTail :: FilePool -> Path -> Word64 -> Word64 -> STM WriteFile
-resumeTail pool path index offset = do
+resumeTail :: FilePool -> Path -> Word64 -> Word64 -> WSID -> STM WriteFile
+resumeTail pool path index offset frontier = do
     checkFailure pool
     stopped <- STM.readTVar (ending pool)
     when stopped (STM.throwSTM (userError "WAL file pool stopped"))
     when (offset < 36) (STM.throwSTM (userError "invalid recovered WAL append offset"))
     (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
     progress <- STM.newTVar FileExecutor.Synced
-    ref <- Queue.newFileRef path offset
+    ref <- Queue.newFileRefAt path offset frontier
     seal <- STM.newTVar Nothing
     STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
     STM.writeTQueue (assignments pool) assignment
@@ -286,7 +288,9 @@ confirmSeal file = do
 -- | Install a validated, closed and synchronized recovered sealed file.
 registerRecoveredSealed :: FilePool -> Path -> Word64 -> Word64 -> WSID -> STM ()
 registerRecoveredSealed pool path index coverage lastWSID = do
-    ref <- Queue.newFileRef path coverage
+    baseRef <- Queue.newFileRefAt path coverage lastWSID
+    registry <- FileProgress.new coverage lastWSID FileProgress.Synced (Just FileProgress.Synced)
+    let ref = baseRef {Queue.fileProgress = registry}
     state <- STM.newTVar (Just (lastWSID, True))
     STM.modifyTVar' (retained pool) (++ [Tracked index path ref Nothing state])
 

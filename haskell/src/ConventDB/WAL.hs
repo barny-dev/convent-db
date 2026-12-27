@@ -125,7 +125,7 @@ start fs directory config apply awaitUnits = do
         Nothing -> pure Nothing
         Just (index, offset) -> do
             let name = either error id (FS.fileName (Codec.filename index))
-            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset)
+            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset frontier)
     dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
     let hooks = Metadata.Hooks (Queue.readReclaimed q) (\wsid -> FilePool.setPersisted pool wsid >> Queue.signalReclamation q)
     metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor

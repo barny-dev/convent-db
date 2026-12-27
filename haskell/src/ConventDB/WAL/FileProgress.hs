@@ -7,6 +7,7 @@ module ConventDB.WAL.FileProgress
     , Snapshot (..)
     , new
     , register
+    , registerRange
     , written
     , synced
     , snapshot
@@ -16,6 +17,7 @@ import Control.Concurrent.STM (STM, TVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Monad (unless, when)
 import ConventDB.WSID (WSID)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 
 data Kind = Header | Records | Seal deriving (Eq, Show)
@@ -23,6 +25,7 @@ data Phase = InFlight | Written | Synced deriving (Eq, Ord, Show)
 data Range = Range
     { rangeStart :: !Word64
     , rangeEnd :: !Word64
+    , rangeFirstWSID :: !(Maybe WSID)
     , rangeWSID :: !(Maybe WSID)
     , rangeKind :: !Kind
     , rangePhase :: !Phase
@@ -47,13 +50,19 @@ new offset frontier header seal = Progress <$> STM.newTVar (Snapshot offset offs
 
 -- | Registration is contiguous and prevents overlapping or overflowing ranges.
 register :: Progress -> Word64 -> Word64 -> Maybe WSID -> Kind -> STM ()
-register (Progress state) start lengthBytes wsid kind = do
+register progress start lengthBytes wsid = registerRange progress start lengthBytes ((\w -> (w, w)) <$> wsid)
+
+registerRange :: Progress -> Word64 -> Word64 -> Maybe (WSID, WSID) -> Kind -> STM ()
+registerRange (Progress state) start lengthBytes wsids kind = do
     s <- STM.readTVar state
     when (lengthBytes == 0 || start /= assignedPosition s || toInteger start + toInteger lengthBytes > toInteger (maxBound :: Word64)) $
         STM.throwSTM (userError "invalid WAL file range")
-    when (sealPhase s /= Nothing) (STM.throwSTM (userError "WAL file already sealed"))
+    when (isJust (sealPhase s)) (STM.throwSTM (userError "WAL file already sealed"))
+    case wsids of
+        Just (first, lastWSID) -> when (first > lastWSID) (STM.throwSTM (userError "invalid WAL WSID range"))
+        Nothing -> pure ()
     let end = start + lengthBytes
-        r = Range start end wsid kind InFlight
+        r = Range start end (fst <$> wsids) (snd <$> wsids) kind InFlight
         header = if kind == Header then InFlight else headerPhase s
         seal = if kind == Seal then Just InFlight else Nothing
     STM.writeTVar state s {assignedPosition = end, headerPhase = header, sealPhase = seal, ranges = ranges s ++ [r]}
@@ -77,7 +86,7 @@ advance (Progress state) start expected target = do
             let newRange = r {rangePhase = target}
                 header = if rangeKind r == Header then target else headerPhase s
                 seal = if rangeKind r == Seal then Just target else sealPhase s
-                frontier old = maybe old id (rangeWSID r)
+                frontier old = fromMaybe old (rangeWSID r)
                 updated =
                     if target == Written
                         then s {writtenPosition = rangeEnd r, writtenWSID = frontier (writtenWSID s)}

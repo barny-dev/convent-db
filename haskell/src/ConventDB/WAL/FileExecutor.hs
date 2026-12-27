@@ -5,6 +5,7 @@ module ConventDB.WAL.FileExecutor
     , WriteProgress (..)
     , new
     , submitWrite
+    , submitWriteWith
     , finish
     , awaitProgress
     , awaitClosed
@@ -24,7 +25,7 @@ import Numeric.Natural (Natural)
 data WriteProgress = Queued | Written | Synced | WriteFailed SomeException
     deriving (Show)
 
-data Job = Job !Offset !ByteString !(TVar WriteProgress)
+data Job = Job !Offset !ByteString !(TVar WriteProgress) !(STM ()) !(STM ())
 
 data FileExecutor = FileExecutor
     { jobs :: !(STM.TBQueue Job)
@@ -47,7 +48,10 @@ new bound sharedFailure path
 
 -- | A successful enqueue retains the buffer until the worker completes I/O.
 submitWrite :: FileExecutor -> Offset -> ByteString -> STM (TVar WriteProgress)
-submitWrite executor offset bytes = do
+submitWrite executor offset bytes = submitWriteWith executor offset bytes (pure ()) (pure ())
+
+submitWriteWith :: FileExecutor -> Offset -> ByteString -> STM () -> STM () -> STM (TVar WriteProgress)
+submitWriteWith executor offset bytes onWritten onSynced = do
     ending <- STM.readTVar (finishing executor)
     failed <- STM.readTVar (failure executor)
     case failed of
@@ -57,7 +61,7 @@ submitWrite executor offset bytes = do
                 then STM.throwSTM (userError "WAL executor already finished")
                 else do
                     progress <- STM.newTVar Queued
-                    STM.writeTBQueue (jobs executor) (Job offset bytes progress)
+                    STM.writeTBQueue (jobs executor) (Job offset bytes progress onWritten onSynced)
                     pure progress
 
 finish :: FileExecutor -> STM ()
@@ -130,12 +134,12 @@ runAssignment fs (Assignment path executor) = Exception.mask $ \restore -> do
         job <- STM.atomically (nextJob executor)
         case job of
             Nothing -> pure ()
-            Just (Job offset bytes progress) -> do
+            Just (Job offset bytes progress onWritten onSynced) -> do
                 result <- tryAny $ do
                     FS.writeAt fs file offset bytes
-                    STM.atomically (STM.writeTVar progress Written)
+                    STM.atomically (STM.writeTVar progress Written >> onWritten)
                     FS.syncFile fs file
-                    STM.atomically (STM.writeTVar progress Synced)
+                    STM.atomically (STM.writeTVar progress Synced >> onSynced)
                 case result of
                     Left e -> do
                         STM.atomically (STM.writeTVar progress (WriteFailed e))
