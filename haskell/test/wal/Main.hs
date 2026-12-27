@@ -822,3 +822,48 @@ main = do
         check "cleanup restart never promotes rejected successor" (Recovery.startupDurability recovered == WSID 1 && null namesAfter)
         repeated <- Recovery.prepareStartup faultFS walDirectory
         check "cleanup restart remains stable" (Recovery.startupDurability repeated == WSID 1 && null (Recovery.startupRecords repeated))
+    (headerOnlyFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation headerOnlyFS
+    FS.createDirectory headerOnlyFS walDirectory
+    headerOnlyFile <- FS.openFile headerOnlyFS (walPath 0) CreateNew
+    FS.writeAt headerOnlyFS headerOnlyFile (Offset 0) header0
+    FS.syncFile headerOnlyFS headerOnlyFile
+    FS.closeFile headerOnlyFS headerOnlyFile
+    headerOnlyStartup <- Recovery.prepareStartup headerOnlyFS walDirectory
+    check "header-only recovery retains append position" (Recovery.appendTarget headerOnlyStartup == Right (Recovery.ResumeFile 0 36 (WSID 0)))
+    (persistedOnlyFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation persistedOnlyFS
+    persistedOnlyScan <- Metadata.inspectReclamation persistedOnlyFS
+    persistedOnlyCursor <- Metadata.stabilize persistedOnlyFS persistedOnlyScan
+    _ <- Metadata.forceStartup persistedOnlyFS persistedOnlyCursor (WSID 5)
+    FS.createDirectory persistedOnlyFS walDirectory
+    persistedOnlyStartup <- Recovery.prepareStartup persistedOnlyFS walDirectory
+    check "P-only recovery preserves WSID high-water" (Recovery.startupDurability persistedOnlyStartup == WSID 5 && Recovery.appendTarget persistedOnlyStartup == Right (Recovery.NewFile 0 (WSID 5)))
+    (malformedFS, _) <- Simulated.newSimulatedFS
+    let malformedPath = FS.root FS.</> either error id (FS.fileName (Codec.filename 0))
+    malformedFile <- FS.openFile malformedFS malformedPath CreateNew
+    FS.writeAt malformedFS malformedFile (Offset 0) (header0 <> ordinary <> Codec.encodeEOF (WSID 2))
+    FS.closeFile malformedFS malformedFile
+    malformedDiscovery <- Recovery.discover malformedFS FS.root
+    check "mismatching EOF stops at last ordinary frame" (case Recovery.lineage malformedDiscovery of [f] -> not (Recovery.sealed f) && Recovery.validEnd f == 62; _ -> False)
+    (failureFS, failureControl) <- Simulated.newSimulatedFS
+    Metadata.createReclamation failureFS
+    FS.createDirectory failureFS walDirectory
+    let failureConfig = WAL.defaultConfig {WAL.preparedFiles = 0}
+    failureService <- WAL.start failureFS walDirectory failureConfig (const (pure ())) (const (pure ()))
+    let failureWAL = Service.handle failureService
+    admittedBeforeFailure <- WAL.submit failureWAL 1 (const "\x01") (const (pure ()))
+    check "write admitted before persistence failure" (admittedBeforeFailure == WAL.Submitted (WSID 1))
+    Simulated.injectFault failureControl "syncFile" 1 (Simulated.Fail FS.OtherIOError)
+    failureJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers failureService)
+    failedDurability <- Timeout.timeout 5000000 (Exception.try (STM.atomically (WAL.awaitDurable failureWAL (WSID 1))) :: IO (Either SomeException ()))
+    check "required persistence failure wakes durability waiter" (case failedDurability of Just (Left _) -> True; _ -> False)
+    failureJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar failureJoins)
+    check "persistence failure terminates all workers" (case failureJoined of Just results -> any (either (const True) (const False)) results; Nothing -> False)

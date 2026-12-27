@@ -166,7 +166,7 @@ prepareStartup fs directory = do
     let path name = directory FS.</> either error id (FS.fileName name)
         filePath index = path (Codec.filename index)
         files = lineage discovery
-        covered file = Codec.previousWSID (scannedHeader file) <= persisted && all (atOrBelow persisted) (scannedRecords file)
+        covered file = not (null (scannedRecords file)) && Codec.previousWSID (scannedHeader file) <= persisted && all (atOrBelow persisted) (scannedRecords file)
         (prefix, survivors) = span covered files
     -- This reserved absent name establishes the directory durability barrier.
     FS.removeFile fs (path ".wal-recovery-sync")
