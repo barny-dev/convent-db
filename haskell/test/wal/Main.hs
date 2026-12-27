@@ -946,3 +946,108 @@ main = do
     STM.atomically (FileProgress.register failedRegistry 36 26 (Just (WSID 1)) FileProgress.Records >> FileProgress.written failedRegistry 36 >> FileProgress.failed failedRegistry 36 "sync failure")
     failedSnapshot <- STM.atomically (FileProgress.snapshot failedRegistry)
     check "file progress retains failure diagnostic" (case FileProgress.ranges failedSnapshot of [r] -> FileProgress.rangePhase r == FileProgress.Failed "sync failure" && FileProgress.durablePosition failedSnapshot == 36; _ -> False)
+    let lineageCase bytes expectedEnd expectedCount = do
+            (caseFS, _) <- Simulated.newSimulatedFS
+            caseFile <- FS.openFile caseFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0))) CreateNew
+            FS.writeAt caseFS caseFile (Offset 0) bytes
+            FS.closeFile caseFS caseFile
+            result <- Recovery.discover caseFS FS.root
+            check "malformed lineage stops at structural boundary" (case Recovery.lineage result of [f] -> Recovery.validEnd f == expectedEnd && length (Recovery.scannedRecords f) == expectedCount && not (Recovery.sealed f); _ -> False)
+        Right lowRecord = Codec.encodeRecord (WSID 1) 7 "\x01"
+    lineageCase (Codec.encodeHeader (Codec.Header 0 (WSID 1)) <> lowRecord) 36 0
+    lineageCase (header0 <> ordinary <> ordinary) 62 1
+    lineageCase (header0 <> Codec.encodeEOF (WSID 0)) 36 0
+    (predecessorFS, _) <- Simulated.newSimulatedFS
+    predecessorA <- FS.openFile predecessorFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0))) CreateNew
+    FS.writeAt predecessorFS predecessorA (Offset 0) (header0 <> ordinary <> Codec.encodeEOF (WSID 1))
+    FS.closeFile predecessorFS predecessorA
+    predecessorB <- FS.openFile predecessorFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 1))) CreateNew
+    FS.writeAt predecessorFS predecessorB (Offset 0) (Codec.encodeHeader (Codec.Header 1 (WSID 0)) <> nextRecord)
+    FS.closeFile predecessorFS predecessorB
+    wrongPredecessor <- Recovery.discover predecessorFS FS.root
+    check "successor predecessor mismatch stops lineage" (map Recovery.scannedIndex (Recovery.lineage wrongPredecessor) == [0] && Recovery.excluded wrongPredecessor == [1])
+    (gatedReserveFS, _) <- Simulated.newSimulatedFS
+    reserveSyncEntered <- MVar.newEmptyMVar
+    reserveSyncProceed <- MVar.newEmptyMVar
+    let gatedReserveBackend = gatedReserveFS {FS.syncFile = \file -> MVar.putMVar reserveSyncEntered () >> MVar.takeMVar reserveSyncProceed >> FS.syncFile gatedReserveFS file}
+    gatedReserveFailure <- STM.newTVarIO Nothing
+    gatedReservePool <- FilePool.new gatedReserveBackend FS.root 0 1 4 gatedReserveFailure
+    gatedReserveQueue <- Queue.new 1 4 (WSID 0)
+    _ <- Queue.submit gatedReserveQueue 1 (const "\x01") (const (pure ()))
+    _ <- Queue.submit gatedReserveQueue 1 (const "\x01") (const (pure ()))
+    gatedReserveWake <- STM.newEmptyTMVarIO
+    _ <- STM.atomically (FilePool.attachQueue (Service.handle gatedReservePool) gatedReserveQueue >> Queue.registerCapacityWakeup gatedReserveQueue gatedReserveWake)
+    gatedReserveJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers gatedReservePool)
+    reserveEntered <- Timeout.timeout 5000000 (MVar.takeMVar reserveSyncEntered)
+    reserveBefore <- STM.atomically (STM.tryReadTMVar gatedReserveWake)
+    check "reserve waiter remains parked while maintenance is gated" (case reserveEntered of Just () -> isNothing reserveBefore; Nothing -> False)
+    MVar.putMVar reserveSyncProceed ()
+    reserveAfter <- Timeout.timeout 5000000 (STM.atomically (STM.takeTMVar gatedReserveWake))
+    check "reserve waiter wakes after gated maintenance" (case reserveAfter of Just () -> True; Nothing -> False)
+    STM.atomically (FilePool.stop (Service.handle gatedReservePool))
+    gatedReserveJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar gatedReserveJoins)
+    check "gated reserve maintenance joins" (maybe False (all (either (const False) (const True))) gatedReserveJoined)
+    (captureFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation captureFS
+    FS.createDirectory captureFS walDirectory
+    captureHandles <- MVar.newMVar []
+    captureArmed <- STM.newTVarIO False
+    captureCount <- MVar.newMVar (0 :: Int)
+    captureFirstEntered <- MVar.newEmptyMVar
+    captureFirstProceed <- MVar.newEmptyMVar
+    captureSecondEntered <- MVar.newEmptyMVar
+    captureSecondProceed <- MVar.newEmptyMVar
+    let metadataPath = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+        captureOpen openedPath mode = do
+            file <- FS.openFile captureFS openedPath mode
+            MVar.modifyMVar_ captureHandles (pure . ((file, openedPath) :))
+            pure file
+        captureSync file = do
+            known <- MVar.readMVar captureHandles
+            armed <- STM.readTVarIO captureArmed
+            let isMetadata = lookup file known == Just metadataPath
+            number <- if armed && isMetadata then MVar.modifyMVar captureCount (\n -> pure (n + 1, n + 1)) else pure 0
+            when (number == 1) (MVar.putMVar captureFirstEntered () >> MVar.takeMVar captureFirstProceed)
+            when (number == 2) (MVar.putMVar captureSecondEntered () >> MVar.takeMVar captureSecondProceed)
+            FS.syncFile captureFS file
+        captureBackend = captureFS {FS.openFile = captureOpen, FS.syncFile = captureSync}
+        captureConfig = WAL.defaultConfig {WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 1}}
+    captureService <- WAL.start captureBackend walDirectory captureConfig (const (pure ())) (const (pure ()))
+    let captureWAL = Service.handle captureService
+    captureJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers captureService)
+    _ <- WAL.submit captureWAL 7 (const "\x01") (const (pure ()))
+    _ <- WAL.submit captureWAL 7 (const "\x02") (const (pure ()))
+    capturedDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable captureWAL (WSID 2)))
+    check "metadata capture setup durable" (case capturedDurable of Just () -> True; Nothing -> False)
+    STM.atomically (STM.writeTVar captureArmed True >> WAL.reportReadDurable captureWAL 7 (WSID 1))
+    captureFirst <- Timeout.timeout 5000000 (MVar.takeMVar captureFirstEntered)
+    check "first metadata sync gated" (case captureFirst of Just () -> True; Nothing -> False)
+    STM.atomically (WAL.reportReadDurable captureWAL 7 (WSID 2))
+    persistedBeforeCapture <- STM.atomically (WAL.readPersisted captureWAL)
+    check "metadata waits for captured sync" (persistedBeforeCapture == WSID 0)
+    MVar.putMVar captureFirstProceed ()
+    captureSecond <- Timeout.timeout 5000000 (MVar.takeMVar captureSecondEntered)
+    capturedFirst <- STM.atomically (WAL.readPersisted captureWAL)
+    check "metadata publishes captured frontier before next sync" (case captureSecond of Just () -> capturedFirst == WSID 1; Nothing -> False)
+    MVar.putMVar captureSecondProceed ()
+    capturedSecond <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted captureWAL >>= STM.check . (>= WSID 2)))
+    check "metadata later publishes advanced frontier" (case capturedSecond of Just () -> True; Nothing -> False)
+    STM.atomically (WAL.requestStop captureWAL)
+    captureStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped captureWAL))
+    check "metadata capture WAL stops" (case captureStopped of Just () -> True; Nothing -> False)
+    captureJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar captureJoins)
+    check "metadata capture workers joined" (maybe False (all (either (const False) (const True))) captureJoined)
