@@ -18,6 +18,7 @@ import ConventDB.WAL.Dispatch qualified as Dispatch
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue qualified as Queue
+import ConventDB.WAL.Recovery qualified as Recovery
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
 import Data.Maybe (isNothing)
@@ -199,3 +200,15 @@ main = do
     firstFile <- FS.readEntireFile dispatchFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 0)))
     secondFile <- FS.readEntireFile dispatchFS (FS.root FS.</> either error id (FS.fileName (Codec.filename 1)))
     check "rollover seals first file" (ByteString.length firstFile == 101 && ByteString.length secondFile == 62)
+    (recoveryFS, _) <- Simulated.newSimulatedFS
+    let recoveryPath i = FS.root FS.</> either error id (FS.fileName (Codec.filename i))
+        Right ordinary = Codec.encodeRecord (WSID 1) 7 "\x01"
+    recoveryFile <- FS.openFile recoveryFS (recoveryPath 0) CreateNew
+    FS.writeAt recoveryFS recoveryFile (Offset 0) (header0 <> ordinary <> Codec.encodeEOF (WSID 1))
+    FS.closeFile recoveryFS recoveryFile
+    gapFile <- FS.openFile recoveryFS (recoveryPath 2) CreateNew
+    FS.writeAt recoveryFS gapFile (Offset 0) (Codec.encodeHeader (Codec.Header 2 (WSID 1)))
+    FS.closeFile recoveryFS gapFile
+    discovery <- Recovery.discover recoveryFS FS.root
+    check "recovery does not cross file index gap" (map Recovery.scannedIndex (Recovery.lineage discovery) == [0] && Recovery.excluded discovery == [2])
+    check "recovery captures sealed record" (case Recovery.lineage discovery of [f] -> Recovery.sealed f && Recovery.scannedRecords f == [Recovery.RecoveredRecord (WSID 1) 7 "\x01"]; _ -> False)
