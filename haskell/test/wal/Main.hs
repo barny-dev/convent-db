@@ -27,6 +27,7 @@ import ConventDB.WSID (WSID (WSID))
 import Data.Binary.Put qualified as Put
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as ByteString.Lazy
+import Data.List (sort)
 import Data.Maybe (isNothing)
 import Data.Word (Word8)
 import Numeric (readHex)
@@ -602,3 +603,23 @@ main = do
     hookFrontier <- STM.atomically (Queue.readAdmission rollbackQueue)
     successfulAfterFailure <- Queue.submit rollbackQueue 1 (const "\x01") (const (pure ()))
     check "builder and hook failure roll back admission" (either (const True) (const False) builderFailure && either (const True) (const False) hookFailure && builderFrontier == WSID 0 && hookFrontier == WSID 0 && successfulAfterFailure == Queue.Submitted (WSID 1))
+    concurrentQueue <- Queue.new 4 8 (WSID 0)
+    admissionGate <- MVar.newEmptyMVar
+    hooksSeen <- STM.newTVarIO []
+    let concurrentSubmit = do
+            MVar.readMVar admissionGate
+            Queue.submit concurrentQueue 5 (const "\x01") $ \wsid -> do
+                frontier <- Queue.readAdmission concurrentQueue
+                unless (frontier == wsid) (STM.throwSTM (userError "hook observed wrong frontier"))
+                STM.modifyTVar' hooksSeen (wsid :)
+    concurrentDone1 <- MVar.newEmptyMVar
+    concurrentDone2 <- MVar.newEmptyMVar
+    _ <- forkFinally concurrentSubmit (MVar.putMVar concurrentDone1)
+    _ <- forkFinally concurrentSubmit (MVar.putMVar concurrentDone2)
+    MVar.putMVar admissionGate ()
+    concurrentResults <- Timeout.timeout 5000000 ((,) <$> MVar.takeMVar concurrentDone1 <*> MVar.takeMVar concurrentDone2)
+    observedHooks <- STM.readTVarIO hooksSeen
+    let submittedWSIDs = case concurrentResults of
+            Just (Right (Queue.Submitted a), Right (Queue.Submitted b)) -> sort [a, b]
+            _ -> []
+    check "concurrent admissions atomically publish matching hooks" (submittedWSIDs == [WSID 1, WSID 2] && sort observedHooks == submittedWSIDs)
