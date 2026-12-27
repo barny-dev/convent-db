@@ -585,3 +585,13 @@ main = do
     rejectedAfterShutdown <- Queue.submit shutdownQueue 1 (const "\x01") (const (pure ()))
     shutdownAdmission <- STM.atomically (Queue.readAdmission shutdownQueue)
     check "shutdown wakes capacity waiter and closes admission" (wokeOnShutdown == Just () && rejectedAfterShutdown == Queue.Closed && shutdownAdmission == WSID 1)
+    failedQueue <- Queue.new 1 1 (WSID 0)
+    _ <- Queue.submit failedQueue 1 (const "\x01") (const (pure ()))
+    failureWake <- STM.newEmptyTMVarIO
+    failureReady <- STM.atomically (Queue.registerCapacityWakeup failedQueue failureWake)
+    check "failure waiter parks" (not failureReady)
+    STM.atomically (Queue.stop failedQueue "storage failure")
+    failureSignalled <- STM.atomically (STM.tryReadTMVar failureWake)
+    rejectedOnFailure <- Queue.submit failedQueue 1 (const "\x01") (const (pure ()))
+    failureAdmission <- STM.atomically (Queue.readAdmission failedQueue)
+    check "terminal failure wakes waiter without allocating" (failureSignalled == Just () && rejectedOnFailure == Queue.Stopped "storage failure" && failureAdmission == WSID 1)
