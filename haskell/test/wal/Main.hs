@@ -11,6 +11,7 @@ import Control.Monad (unless)
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
 import ConventDB.FS.Simulated qualified as Simulated
+import ConventDB.Metadata qualified as Metadata
 import ConventDB.Service qualified as Service
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.Completion qualified as Completion
@@ -217,3 +218,29 @@ main = do
     let unknown = Recovery.Discovery [Recovery.ScannedFile 0 (Codec.Header 0 (WSID 0)) [Recovery.RecoveredRecord (WSID 1) 7 "\xff"] 62 False 62] []
     check "unknown replay tag is fatal" (Recovery.replaySpan (WSID 0) unknown == Left (Recovery.UnknownOperation (WSID 1) 7 255))
     check "unknown tag below persisted frontier is ignored" (Recovery.replaySpan (WSID 1) unknown == Right (WSID 1, []))
+    (startupFS, startupControl) <- Simulated.newSimulatedFS
+    Metadata.createReclamation startupFS
+    metadataScan <- Metadata.inspectReclamation startupFS
+    metadataCursor <- Metadata.stabilize startupFS metadataScan
+    _ <- Metadata.forceStartup startupFS metadataCursor (WSID 1)
+    let walDirectory = FS.root FS.</> either error id (FS.fileName "wal")
+        walPath index = walDirectory FS.</> either error id (FS.fileName (Codec.filename index))
+        Right nextRecord = Codec.encodeRecord (WSID 2) 7 "\x01"
+    FS.createDirectory startupFS walDirectory
+    a <- FS.openFile startupFS (walPath 0) CreateNew
+    FS.writeAt startupFS a (Offset 0) (header0 <> ordinary <> ByteString.take 10 nextRecord)
+    FS.syncFile startupFS a
+    FS.closeFile startupFS a
+    b <- FS.openFile startupFS (walPath 1) CreateNew
+    FS.writeAt startupFS b (Offset 0) (Codec.encodeHeader (Codec.Header 1 (WSID 1)) <> nextRecord)
+    FS.syncFile startupFS b
+    FS.closeFile startupFS b
+    Simulated.injectFault startupControl "removeFile" 2 (Simulated.CrashAfter Simulated.PowerLoss)
+    interrupted <- Exception.try (Recovery.prepareStartup startupFS walDirectory) :: IO (Either SomeException Recovery.Startup)
+    check "startup cleanup interrupted" (either (const True) (const False) interrupted)
+    Simulated.restart startupControl
+    resumed <- Recovery.prepareStartup startupFS walDirectory
+    remaining <- FS.listDirectory startupFS walDirectory
+    check "startup excludes successor before prefix retirement" (Recovery.startupDurability resumed == WSID 1 && null remaining)
+    resumedAgain <- Recovery.prepareStartup startupFS walDirectory
+    check "startup cleanup is repeatable" (Recovery.startupDurability resumedAgain == WSID 1 && null (Recovery.startupRecords resumedAgain))

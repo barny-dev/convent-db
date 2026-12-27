@@ -1,4 +1,4 @@
--- | Read-only physical WAL discovery. This module does not mutate the namespace.
+-- | Physical WAL discovery and ordered startup stabilization.
 module ConventDB.WAL.Recovery
     ( RecoveredRecord (..)
     , ScannedFile (..)
@@ -6,12 +6,17 @@ module ConventDB.WAL.Recovery
     , RecoveryError (..)
     , discover
     , replaySpan
+    , Startup (..)
+    , prepareStartup
     ) where
 
 import Control.Exception (Exception)
 import Control.Exception qualified as Exception
+import Control.Monad (unless, when)
 import ConventDB.FS (FS, Offset (Offset), Path, Size (Size))
 import ConventDB.FS qualified as FS
+import ConventDB.Metadata (Cursor)
+import ConventDB.Metadata qualified as Metadata
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WSID (WSID)
 import Data.Binary.Get qualified as Get
@@ -128,3 +133,47 @@ replaySpan persisted discovery = do
             Just (tag, _)
                 | tag == 1 || tag == 2 || tag == 3 -> Right ()
                 | otherwise -> Left (UnknownOperation wsid suid tag)
+
+{- | The resolved state is retained before physical cleanup. The caller must
+hold exclusive database ownership and complete the global replay barrier.
+-}
+data Startup = Startup
+    { startupCursor :: !Cursor
+    , startupDurability :: !WSID
+    , startupRecords :: ![RecoveredRecord]
+    , startupLineage :: ![ScannedFile]
+    , startupSurvivors :: ![ScannedFile]
+    }
+
+{- | Preflight every WAL header and replay tag, stabilize metadata, durably
+remove rejected suffixes highest-first, truncate the tail, retire the
+P-covered prefix oldest-first, and synchronize survivors before replay.
+-}
+prepareStartup :: FS f -> Path -> IO Startup
+prepareStartup fs directory = do
+    discovery <- discover fs directory
+    metadataScan <- Metadata.inspectReclamation fs
+    let persisted = Metadata.scanCovered metadataScan
+    (frontier, records) <- either Exception.throwIO pure (replaySpan persisted discovery)
+    cursor <- Metadata.stabilize fs metadataScan
+    unless (Metadata.cursorCovered cursor == persisted) $
+        Exception.throwIO (userError "WAL metadata changed during startup")
+    let path name = directory FS.</> either error id (FS.fileName name)
+        filePath index = path (Codec.filename index)
+        files = lineage discovery
+        covered file = Codec.previousWSID (scannedHeader file) <= persisted && all (atOrBelow persisted) (scannedRecords file)
+        (prefix, survivors) = span covered files
+    -- This reserved absent name establishes the directory durability barrier.
+    FS.removeFile fs (path ".wal-recovery-sync")
+    mapM_ (FS.removeFile fs . filePath) (reverse (excluded discovery))
+    case reverse files of
+        [] -> pure ()
+        tailFile : _ -> when (validEnd tailFile < observedSize tailFile) $
+            FS.withFile fs (filePath (scannedIndex tailFile)) FS.ReadWrite $ \file -> do
+                FS.setFileSize fs file (Size (validEnd tailFile))
+                FS.syncFile fs file
+    mapM_ (FS.removeFile fs . filePath . scannedIndex) prefix
+    mapM_ (\file -> FS.withFile fs (filePath (scannedIndex file)) FS.ReadWrite (FS.syncFile fs)) survivors
+    pure (Startup cursor frontier records files survivors)
+  where
+    atOrBelow bound (RecoveredRecord wsid _ _) = wsid <= bound
