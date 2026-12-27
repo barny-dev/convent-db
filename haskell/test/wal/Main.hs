@@ -830,6 +830,57 @@ main = do
         check "reader cancellation leaves WAL usable" (case cancelStopped of Just () -> True; Nothing -> False)
         cancelJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar cancelJoins)
         check "reader cancellation workers joined" (maybe False (all (either (const False) (const True))) cancelJoined)
+    forM_ [0 :: Int, 1, 2] $ \mode -> do
+        (consumerFS, _) <- Simulated.newSimulatedFS
+        Metadata.createReclamation consumerFS
+        FS.createDirectory consumerFS walDirectory
+        retiredConsumerFile <- MVar.newEmptyMVar
+        let removeConsumerFile filePath = do
+                FS.removeFile consumerFS filePath
+                when (filePath == walPath 0) (MVar.putMVar retiredConsumerFile ())
+            consumerBackend = consumerFS {FS.removeFile = removeConsumerFile}
+        consumerService <- WAL.start consumerBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
+        let consumerWAL = Service.handle consumerService
+        consumerJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers consumerService)
+        _ <- WAL.submit consumerWAL 1 (const "\x01") (const (pure ()))
+        _ <- WAL.submit consumerWAL 1 (const "\x02") (const (pure ()))
+        consumerDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable consumerWAL (WSID 2)))
+        check "consumer test entries durable" (case consumerDurable of Just () -> True; Nothing -> False)
+        consumerEntered <- MVar.newEmptyMVar
+        consumerGate <- MVar.newEmptyMVar
+        consumerDone <- MVar.newEmptyMVar
+        consumerThread <-
+            forkFinally
+                ( WAL.withRange consumerWAL 1 (WSID 0) (WSID 1) $ \entries -> do
+                    check "bracketed consumer receives entry" (map WAL.entryWSID entries == [WSID 1])
+                    MVar.putMVar consumerEntered ()
+                    MVar.takeMVar consumerGate
+                    when (mode == 1) (Exception.throwIO (userError "consumer failure"))
+                )
+                (MVar.putMVar consumerDone)
+        enteredConsumer <- Timeout.timeout 5000000 (MVar.takeMVar consumerEntered)
+        check "bracketed consumer entered" (case enteredConsumer of Just () -> True; Nothing -> False)
+        STM.atomically (WAL.reportReadDurable consumerWAL 1 (WSID 2))
+        consumerPersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted consumerWAL >>= STM.check . (>= WSID 2)))
+        beforeConsumerDone <- MVar.tryReadMVar retiredConsumerFile
+        check "consumer protects file while reclamation is pending" (case consumerPersisted of Just () -> isNothing beforeConsumerDone; Nothing -> False)
+        if mode == 2 then throwTo consumerThread TestCancellation else MVar.putMVar consumerGate ()
+        consumerResult <- Timeout.timeout 5000000 (MVar.takeMVar consumerDone)
+        check "consumer result propagated" (case (mode, consumerResult) of (0, Just (Right ())) -> True; (1, Just (Left _)) -> True; (2, Just (Left _)) -> True; _ -> False)
+        consumerRetired <- Timeout.timeout 5000000 (MVar.takeMVar retiredConsumerFile)
+        check "consumer exit releases file protection" (case consumerRetired of Just () -> True; Nothing -> False)
+        STM.atomically (WAL.requestStop consumerWAL)
+        consumerStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped consumerWAL))
+        check "consumer WAL stopped" (case consumerStopped of Just () -> True; Nothing -> False)
+        consumerJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar consumerJoins)
+        check "consumer workers joined" (maybe False (all (either (const False) (const True))) consumerJoined)
     let cleanupFaults =
             [ ("removeFile", 3, Simulated.CrashBefore Simulated.PowerLoss)
             , ("removeFile", 3, Simulated.CrashAfter Simulated.PowerLoss)
