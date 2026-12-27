@@ -831,7 +831,14 @@ main = do
         check "reader reached gated disk read" (case blockedRead of Just () -> True; Nothing -> False)
         if customCancellation then throwTo blockedReader TestCancellation else killThread blockedReader
         readerCancelled <- Timeout.timeout 5000000 (MVar.takeMVar cancelledReadResult)
-        check "reader cancellation completes" (case readerCancelled of Just (Left _) -> True; _ -> False)
+        check "reader cancellation propagates" $ case readerCancelled of
+            Just (Left e) ->
+                if customCancellation
+                    then case Exception.fromException e :: Maybe TestCancellation of Just TestCancellation -> True; Nothing -> False
+                    else case Exception.fromException e :: Maybe Exception.AsyncException of Just Exception.ThreadKilled -> True; _ -> False
+            _ -> False
+        afterReaderCancel <- WAL.submit cancelWAL 1 (const "\x03") (const (pure ()))
+        check "reader cancellation leaves admission open" (afterReaderCancel == WAL.Submitted (WSID 3))
         STM.atomically (WAL.reportReadDurable cancelWAL 1 (WSID 2))
         cancelPersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted cancelWAL >>= STM.check . (>= WSID 2)))
         cancelRetirement <- Timeout.timeout 5000000 (MVar.takeMVar cancelRetired)
@@ -994,6 +1001,8 @@ main = do
         check "runtime failing entry was admitted" (failingAdmission == WAL.Submitted (WSID 2))
         targetEntered <- Timeout.timeout 5000000 (MVar.takeMVar failureEntered)
         check "targeted persistence operation entered" (case targetEntered of Just () -> True; Nothing -> False)
+        beforeFailure <- STM.atomically ((,) <$> WAL.status writeFailWAL (WSID 1) <*> WAL.status writeFailWAL (WSID 2))
+        check "pending persistence does not publish durability" (beforeFailure == (WAL.Durable, WAL.Admitted))
         capacityWake <- STM.newEmptyTMVarIO
         capacityReady <- STM.atomically (WAL.registerCapacityWakeup writeFailWAL capacityWake)
         check "capacity waiter starts blocked" (not capacityReady)
