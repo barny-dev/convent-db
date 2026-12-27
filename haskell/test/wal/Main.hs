@@ -575,3 +575,13 @@ main = do
     STM.atomically (Queue.release mixedLease)
     unpinnedFiles <- STM.readTVarIO (Queue.fileReaders mixedRef)
     check "retrieval lease releases file pin" (unpinnedFiles == 0)
+    shutdownQueue <- Queue.new 1 1 (WSID 0)
+    _ <- Queue.submit shutdownQueue 1 (const "\x01") (const (pure ()))
+    shutdownWake <- STM.newEmptyTMVarIO
+    wasReady <- STM.atomically (Queue.registerCapacityWakeup shutdownQueue shutdownWake)
+    check "full queue parks capacity waiter" (not wasReady)
+    STM.atomically (Queue.closeAdmissions shutdownQueue)
+    wokeOnShutdown <- STM.atomically (STM.tryReadTMVar shutdownWake)
+    rejectedAfterShutdown <- Queue.submit shutdownQueue 1 (const "\x01") (const (pure ()))
+    shutdownAdmission <- STM.atomically (Queue.readAdmission shutdownQueue)
+    check "shutdown wakes capacity waiter and closes admission" (wokeOnShutdown == Just () && rejectedAfterShutdown == Queue.Closed && shutdownAdmission == WSID 1)
