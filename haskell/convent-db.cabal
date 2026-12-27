@@ -43,9 +43,10 @@ test-suite wal-codec-tests
   main-is: Main.hs
   hs-source-dirs: test/wal, src
   other-modules: ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WAL.Recovery, ConventDB.WSID, ConventDB.CRC32C,
-                 ConventDB.FS, ConventDB.FS.Simulated, ConventDB.Service, ConventDB.WAL,
+                 ConventDB.FS, ConventDB.FS.Simulated, ConventDB.FS.Linux, ConventDB.FS.Linux.Native, ConventDB.Service, ConventDB.WAL,
                  ConventDB.Metadata, ConventDB.Metadata.Codec, ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
-  build-depends: base, bytestring, binary, stm, array, containers
+  build-depends: base, bytestring, binary, stm, array, containers, directory, filepath, unix
+  c-sources: cbits/fs.c
   default-language: Haskell2010
   default-extensions: ImportQualifiedPost
   ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module -threaded

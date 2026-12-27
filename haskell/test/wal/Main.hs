@@ -11,6 +11,7 @@ import Control.Monad (unless)
 import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
+import ConventDB.FS.Linux qualified as Linux
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Metadata qualified as Metadata
 import ConventDB.Service qualified as Service
@@ -29,6 +30,9 @@ import Data.ByteString.Lazy qualified as ByteString.Lazy
 import Data.Maybe (isNothing)
 import Data.Word (Word8)
 import Numeric (readHex)
+import System.Directory qualified as Directory
+import System.FilePath qualified as FilePath
+import System.Posix.Process (getProcessID)
 import System.Timeout qualified as Timeout
 
 hex :: String -> ByteString.ByteString
@@ -522,3 +526,34 @@ main = do
     STM.atomically (FilePool.stop (Service.handle reserveService))
     reserveJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar reserveJoins)
     check "reserve maintenance workers joined" (maybe False (all (either (const False) (const True))) reserveJoined)
+    pid <- getProcessID
+    tmpDirectory <- Directory.getTemporaryDirectory
+    let linuxRoot = tmpDirectory FilePath.</> ("conventdb-wal-" ++ show pid)
+    Exception.bracket_ (Directory.createDirectory linuxRoot) (Directory.removePathForcibly linuxRoot) $ do
+        linuxFS <- Linux.newLinuxFS linuxRoot
+        Metadata.createReclamation linuxFS
+        FS.createDirectory linuxFS walDirectory
+        linuxService <- WAL.start linuxFS walDirectory WAL.defaultConfig (const (pure ())) (const (pure ()))
+        let linuxWAL = Service.handle linuxService
+        linuxJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers linuxService)
+        linuxWrite <- WAL.submit linuxWAL 7 (const "\x01") (const (pure ()))
+        check "Linux WAL admission" (linuxWrite == WAL.Submitted (WSID 1))
+        linuxDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable linuxWAL (WSID 1)))
+        check "Linux WAL sync" (case linuxDurable of Just () -> True; Nothing -> False)
+        STM.atomically (WAL.requestStop linuxWAL)
+        linuxStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped linuxWAL))
+        check "Linux WAL shutdown" (case linuxStopped of Just () -> True; Nothing -> False)
+        linuxJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar linuxJoins)
+        check "Linux WAL workers joined" (maybe False (all (either (const False) (const True))) linuxJoined)
+        replayed <- STM.newTQueueIO
+        reopened <- WAL.start linuxFS walDirectory WAL.defaultConfig (STM.atomically . STM.writeTQueue replayed) (const (pure ()))
+        recoveredRecord <- STM.atomically (STM.readTQueue replayed)
+        recoveredP <- STM.atomically (WAL.readPersisted (Service.handle reopened))
+        check "Linux recovery and forced metadata" (recoveredRecord == Recovery.RecoveredRecord (WSID 1) 7 "\x01" && recoveredP == WSID 1)

@@ -46,9 +46,9 @@ These behaviors cannot be validated by filesystem tests alone. Their components 
 | Missing coverage | Consequence and trigger |
 |---|---|
 | Full ownership and PID protocol | Contention, owner death and PID handling remain unverified; test when database ownership/bootstrap is implemented. |
-| WAL durability publication and ordering | A durability frontier might advance across a gap; test with the WAL dispatcher and completion processing. |
+| WAL durability publication and ordering | WAL tests exercise ordered completion and a Linux end-to-end write. Native fault injection and controlled cross-file sync ordering remain to be tested when a native syscall seam is available. |
 | Cell truncation and persistence | A shorter persisted value might retain a stale suffix; test when the Cell writer exists. |
 | Reclamation file compaction | The metadata suite covers ordinary replacement and later append on Linux and the simulator, plus simulator call-boundary crashes during replacement. Native power-loss behavior and simulator limitations remain outside this test. |
-| WAL recycling and retirement | A crash might expose cleared or stale files under required names; test when recycling and retirement exist. |
-| Repeated crashes during recovery | Cleanup might not remain restartable; test when database recovery exists. |
+| WAL recycling and retirement | Simulator tests exercise retirement gates and an interrupted recycle. Native power-loss outcomes remain unverified; test with a crashable filesystem. |
+| Repeated crashes during recovery | WAL simulator tests exercise selected interrupted cleanup and restart cases. Extend these to native power-loss outcomes when a crashable filesystem is available. |
 | Cross-language interoperability | Implementations might disagree on ownership, bytes or recovery; test when a second implementation is available. |
