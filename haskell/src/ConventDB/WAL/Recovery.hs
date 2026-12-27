@@ -5,6 +5,7 @@ module ConventDB.WAL.Recovery
     , Discovery (..)
     , RecoveryError (..)
     , discover
+    , replaySpan
     ) where
 
 import Control.Exception (Exception)
@@ -18,7 +19,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as ByteString.Lazy
 import Data.List (sortOn)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32, Word64, Word8)
 
 data RecoveredRecord = RecoveredRecord !WSID !Word64 !ByteString deriving (Eq, Show)
 data ScannedFile = ScannedFile
@@ -32,7 +33,11 @@ data ScannedFile = ScannedFile
     deriving (Eq, Show)
 data Discovery = Discovery {lineage :: ![ScannedFile], excluded :: ![Word64]}
     deriving (Eq, Show)
-data RecoveryError = UnsupportedWALVersion !Word64 !Word32 deriving (Eq, Show)
+data RecoveryError
+    = UnsupportedWALVersion !Word64 !Word32
+    | UnknownOperation !WSID !Word64 !Word8
+    | EmptyRecoveredContent !WSID !Word64
+    deriving (Eq, Show)
 instance Exception RecoveryError
 
 -- All canonical headers are checked before ordinary lineage discovery, even
@@ -106,3 +111,20 @@ discover fs directory = do
                 case Codec.decodeRecord bytes of
                     Right (Codec.EOF lastWSID, _) | lastWSID == previous -> done (offset + 13) records True
                     _ -> done offset records False
+
+-- | Filter by the metadata cursor and preflight tags before cleanup or replay.
+replaySpan :: WSID -> Discovery -> Either RecoveryError (WSID, [RecoveredRecord])
+replaySpan persisted discovery = do
+    let records = [record | file <- lineage discovery, record@(RecoveredRecord wsid _ _) <- scannedRecords file, wsid > persisted]
+    mapM_ validate records
+    let frontier = case reverse records of
+            RecoveredRecord wsid _ _ : _ -> wsid
+            [] -> persisted
+    pure (frontier, records)
+  where
+    validate (RecoveredRecord wsid suid content) =
+        case ByteString.uncons content of
+            Nothing -> Left (EmptyRecoveredContent wsid suid)
+            Just (tag, _)
+                | tag == 1 || tag == 2 || tag == 3 -> Right ()
+                | otherwise -> Left (UnknownOperation wsid suid tag)

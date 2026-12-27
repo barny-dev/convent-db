@@ -212,3 +212,8 @@ main = do
     discovery <- Recovery.discover recoveryFS FS.root
     check "recovery does not cross file index gap" (map Recovery.scannedIndex (Recovery.lineage discovery) == [0] && Recovery.excluded discovery == [2])
     check "recovery captures sealed record" (case Recovery.lineage discovery of [f] -> Recovery.sealed f && Recovery.scannedRecords f == [Recovery.RecoveredRecord (WSID 1) 7 "\x01"]; _ -> False)
+    check "recovery filters persisted records" (Recovery.replaySpan (WSID 1) discovery == Right (WSID 1, []))
+    check "recovery captures replay span" (Recovery.replaySpan (WSID 0) discovery == Right (WSID 1, [Recovery.RecoveredRecord (WSID 1) 7 "\x01"]))
+    let unknown = Recovery.Discovery [Recovery.ScannedFile 0 (Codec.Header 0 (WSID 0)) [Recovery.RecoveredRecord (WSID 1) 7 "\xff"] 62 False 62] []
+    check "unknown replay tag is fatal" (Recovery.replaySpan (WSID 0) unknown == Left (Recovery.UnknownOperation (WSID 1) 7 255))
+    check "unknown tag below persisted frontier is ignored" (Recovery.replaySpan (WSID 1) unknown == Right (WSID 1, []))
