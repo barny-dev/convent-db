@@ -84,6 +84,7 @@ main = do
     _ <- STM.atomically (Queue.takeDispatch reclaimQueue)
     _ <- STM.atomically (Queue.takeDispatch reclaimQueue)
     _ <- STM.atomically (Queue.takeDispatch reclaimQueue)
+    STM.atomically (Queue.commitDispatchThrough reclaimQueue (WSID 3))
     STM.atomically (Queue.markReadDurable reclaimQueue 2 (WSID 3))
     gap <- STM.atomically (Queue.coveredThrough reclaimQueue (WSID 0))
     check "coverage remains contiguous" (gap == WSID 0)

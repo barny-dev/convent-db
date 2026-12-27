@@ -177,6 +177,7 @@ dispatchEntries d active predecessor entries = do
     STM.atomically $ do
         progress <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset offset) bytes
         Completion.register (completion d) (FilePool.fileExecutor file) progress (Just lastWSID)
+        Queue.commitDispatchThrough (queue d) lastWSID
         when seal (FileExecutor.finish (FilePool.fileExecutor file))
     let next = if seal then Nothing else Just (file, end)
     dispatchEntries d next lastWSID rest

@@ -9,6 +9,7 @@ module ConventDB.WAL.Queue
     , registerCapacityWakeup
     , readAdmission
     , takeDispatch
+    , commitDispatchThrough
     , markReadDurable
     , coveredThrough
     , readReclaimed
@@ -48,6 +49,7 @@ data Entry = Entry
 data Slot = Slot
     { slotEntry :: !Entry
     , slotCovered :: !(TVar Bool)
+    , slotClaimed :: !(TVar Bool)
     , slotDispatched :: !(TVar Bool)
     , slotReaders :: !(TVar Int)
     }
@@ -67,6 +69,7 @@ data Queue = Queue
     , submission :: !(TVar Position)
     , popPosition :: !(TVar Position)
     , writer :: !(TVar Position)
+    , claim :: !(TVar Position)
     , pending :: !(TVar Int)
     , reserve :: !(TVar [Block])
     , wakeups :: !(TVar [STM.TMVar ()])
@@ -97,13 +100,14 @@ new size bound initial
         pos <- STM.newTVarIO (Position first 0)
         headPosition <- STM.newTVarIO (Position first 0)
         writerPosition <- STM.newTVarIO (Position first 0)
+        claimPosition <- STM.newTVarIO (Position first 0)
         undispatched <- STM.newTVarIO 0
         blocks <- STM.newTVarIO [spare]
         waiting <- STM.newTVarIO []
         failed <- STM.newTVarIO Nothing
         r <- STM.newTVarIO initial
         signalVar <- STM.newEmptyTMVarIO
-        Queue size bound a n pos headPosition writerPosition undispatched blocks waiting failed r signalVar <$> STM.newTVarIO False
+        Queue size bound a n pos headPosition writerPosition claimPosition undispatched blocks waiting failed r signalVar <$> STM.newTVarIO False
 
 readAdmission :: Queue -> STM WSID
 readAdmission = STM.readTVar . admission
@@ -158,9 +162,10 @@ submit q suid build hook = Exception.mask_ loop
                                                     pure (b, 0)
                                             else pure (block, offset)
                                     covered <- STM.newTVar False
+                                    claimed <- STM.newTVar False
                                     dispatched <- STM.newTVar False
                                     readers <- STM.newTVar 0
-                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame timestamp) covered dispatched readers))
+                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame timestamp) covered claimed dispatched readers))
                                     STM.writeTVar (submission q) (Position target (index + 1))
                                     STM.writeTVar (count q) (n + 1)
                                     STM.modifyTVar' (pending q) (+ 1)
@@ -197,14 +202,14 @@ signal q = do
     STM.writeTVar (wakeups q) []
     mapM_ (\wake -> STM.tryPutTMVar wake () >> pure ()) actions
 
--- | Advance only the dispatcher cursor; entries stay in their slots.
+-- | Claim entries for a batch without advancing the dispatched cursor.
 takeDispatch :: Queue -> STM (Maybe Entry)
 takeDispatch q = do
     remaining <- STM.readTVar (pending q)
     if remaining == 0
         then pure Nothing
         else do
-            Position current offset <- STM.readTVar (writer q)
+            Position current offset <- STM.readTVar (claim q)
             (block, index) <-
                 if offset == blockSize q
                     then do
@@ -217,8 +222,8 @@ takeDispatch q = do
             case value of
                 Nothing -> STM.retry
                 Just slot -> do
-                    STM.writeTVar (slotDispatched slot) True
-                    STM.writeTVar (writer q) (Position block (index + 1))
+                    STM.writeTVar (slotClaimed slot) True
+                    STM.writeTVar (claim q) (Position block (index + 1))
                     STM.writeTVar (pending q) (remaining - 1)
                     pure (Just (slotEntry slot))
 
@@ -306,6 +311,9 @@ popThrough q = do
                                     Position writerBlock writerOffset <- STM.readTVar (writer q)
                                     when (nextBlock writerBlock == nextBlock old && writerOffset == blockSize q) $
                                         STM.writeTVar (writer q) (Position block 0)
+                                    Position claimBlock claimOffset <- STM.readTVar (claim q)
+                                    when (nextBlock claimBlock == nextBlock old && claimOffset == blockSize q) $
+                                        STM.writeTVar (claim q) (Position block 0)
                                     STM.writeTVar (nextBlock old) Nothing
                                     blocks <- STM.readTVar (reserve q)
                                     when (null blocks) $ STM.writeTVar (reserve q) [old]
@@ -382,3 +390,23 @@ closeAdmissions :: Queue -> STM ()
 closeAdmissions q = do
     STM.writeTVar (admissionsClosed q) True
     signal q
+
+-- | Publish the actual dispatch cursor with the corresponding file job.
+commitDispatchThrough :: Queue -> WSID -> STM ()
+commitDispatchThrough q target = do
+    start <- STM.readTVar (writer q)
+    let go pos = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.throwSTM (userError "missing claimed WAL slot")
+                Just slot -> do
+                    claimed <- STM.readTVar (slotClaimed slot)
+                    let wsid = entryWSID (slotEntry slot)
+                    unless (claimed && wsid <= target) $
+                        STM.throwSTM (userError "invalid WAL dispatch frontier")
+                    STM.writeTVar (slotDispatched slot) True
+                    let next = Position block (index + 1)
+                    STM.writeTVar (writer q) next
+                    when (wsid < target) (go next)
+    go start
