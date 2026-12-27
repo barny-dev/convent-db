@@ -8,6 +8,7 @@ import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
 import Control.Monad (unless)
+import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
 import ConventDB.FS.Simulated qualified as Simulated
@@ -22,7 +23,9 @@ import ConventDB.WAL.FilePool qualified as FilePool
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WAL.Recovery qualified as Recovery
 import ConventDB.WSID (WSID (WSID))
+import Data.Binary.Put qualified as Put
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Lazy qualified as ByteString.Lazy
 import Data.Maybe (isNothing)
 import Data.Word (Word8)
 import Numeric (readHex)
@@ -422,3 +425,72 @@ main = do
     STM.atomically (FilePool.stop recyclePool)
     recycleJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar recycleJoins)
     check "recycling workers joined" (maybe False (all (either (const False) (const True))) recycleJoined)
+    let checksum bytes = ByteString.Lazy.toStrict (Put.runPut (Put.putWord32le (CRC32C.crc32c bytes)))
+        emptyPrefix = ByteString.Lazy.toStrict (Put.runPut (Put.putWord8 0x21 >> Put.putWord64le 1 >> Put.putWord64le 7 >> Put.putWord32le 0))
+        zeroFrame = emptyPrefix <> checksum emptyPrefix
+    check "zero-length frame invalid even with valid checksum" (Codec.decodeRecord zeroFrame == Left Codec.InvalidLength)
+    let corruptRecord = ByteString.take 27 record <> ByteString.singleton (ByteString.last record + 1)
+    check "corrupt record checksum rejected" (Codec.decodeRecord corruptRecord == Left Codec.InvalidRecord)
+    (versionFS, _) <- Simulated.newSimulatedFS
+    let versionPath index = FS.root FS.</> either error id (FS.fileName (Codec.filename index))
+        supportedHeader = Codec.encodeHeader (Codec.Header 5 (WSID 0))
+        unsupportedPrefix = ByteString.take 8 supportedHeader <> "\x02\x00\x00\x00" <> ByteString.take 20 (ByteString.drop 12 supportedHeader)
+        unsupportedHeader = unsupportedPrefix <> checksum unsupportedPrefix
+    earlyInvalid <- FS.openFile versionFS (versionPath 0) CreateNew
+    FS.writeAt versionFS earlyInvalid (Offset 0) "invalid"
+    FS.closeFile versionFS earlyInvalid
+    lateUnsupported <- FS.openFile versionFS (versionPath 5) CreateNew
+    FS.writeAt versionFS lateUnsupported (Offset 0) unsupportedHeader
+    FS.closeFile versionFS lateUnsupported
+    versionResult <- Exception.try (Recovery.discover versionFS FS.root) :: IO (Either Recovery.RecoveryError Recovery.Discovery)
+    check "unsupported version beyond invalid prefix is fatal" (versionResult == Left (Recovery.UnsupportedWALVersion 5 2))
+    stillPresent <- FS.listDirectory versionFS FS.root
+    check "version preflight is read-only" (length stillPresent == 2)
+    (stabilizeFS, stabilizeControl) <- Simulated.newSimulatedFS
+    Metadata.createReclamation stabilizeFS
+    FS.createDirectory stabilizeFS walDirectory
+    volatileFile <- FS.openFile stabilizeFS (walPath 0) CreateNew
+    FS.writeAt stabilizeFS volatileFile (Offset 0) (header0 <> ordinary)
+    FS.closeFile stabilizeFS volatileFile
+    Simulated.injectFault stabilizeControl "listDirectory" 1 (Simulated.CrashBefore Simulated.ProcessCrash)
+    _ <- Exception.try (FS.listDirectory stabilizeFS walDirectory) :: IO (Either SomeException [FS.FileName])
+    Simulated.restart stabilizeControl
+    stabilized <- Recovery.prepareStartup stabilizeFS walDirectory
+    check "process crash exposes valid replay input" (Recovery.startupDurability stabilized == WSID 1)
+    Simulated.injectFault stabilizeControl "listDirectory" 1 (Simulated.CrashBefore Simulated.PowerLoss)
+    _ <- Exception.try (FS.listDirectory stabilizeFS walDirectory) :: IO (Either SomeException [FS.FileName])
+    Simulated.restart stabilizeControl
+    afterPowerLoss <- Recovery.discover stabilizeFS walDirectory
+    check "startup sync preserves inputs across later power loss" (case Recovery.lineage afterPowerLoss of [f] -> Recovery.scannedRecords f == [Recovery.RecoveredRecord (WSID 1) 7 "\x01"]; _ -> False)
+    (recycleCrashFS, recycleCrashControl) <- Simulated.newSimulatedFS
+    Metadata.createReclamation recycleCrashFS
+    crashScan <- Metadata.inspectReclamation recycleCrashFS
+    crashCursor <- Metadata.stabilize recycleCrashFS crashScan
+    _ <- Metadata.forceStartup recycleCrashFS crashCursor (WSID 1)
+    FS.createDirectory recycleCrashFS walDirectory
+    crashOld <- FS.openFile recycleCrashFS (walPath 0) CreateNew
+    FS.writeAt recycleCrashFS crashOld (Offset 0) (header0 <> ordinary <> Codec.encodeEOF (WSID 1))
+    FS.syncFile recycleCrashFS crashOld
+    FS.closeFile recycleCrashFS crashOld
+    crashFailure <- STM.newTVarIO Nothing
+    crashService <- FilePool.new recycleCrashFS walDirectory 1 1 4 crashFailure
+    let crashPool = Service.handle crashService
+    STM.atomically $ do
+        FilePool.registerRecoveredSealed crashPool (walPath 0) 0 75 (WSID 1)
+        FilePool.setReclaimable crashPool (WSID 2)
+        FilePool.setPersisted crashPool (WSID 1)
+    Simulated.injectFault recycleCrashControl "renameFile" 1 (Simulated.CrashAfter Simulated.PowerLoss)
+    crashJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers crashService)
+    crashWorkers <- Timeout.timeout 5000000 (mapM MVar.takeMVar crashJoins)
+    check "failed recycle terminates workers before restart" (case crashWorkers of Just results -> all (either (const True) (const False)) results; Nothing -> False)
+    Simulated.restart recycleCrashControl
+    recoveredAfterRecycle <- Recovery.prepareStartup recycleCrashFS walDirectory
+    crashNames <- FS.listDirectory recycleCrashFS walDirectory
+    check "interrupted recycle cannot revive stale history" (Recovery.startupDurability recoveredAfterRecycle == WSID 1 && null crashNames)
