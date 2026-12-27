@@ -16,6 +16,7 @@ module ConventDB.WAL.Queue
     , FileRef (..)
     , newFileRef
     , newFileRefAt
+    , newFileRefWithHeader
     , assignLocations
     , releaseDurable
     , EntrySource (..)
@@ -82,8 +83,11 @@ newFileRef :: Path -> Word64 -> STM FileRef
 newFileRef path coverage = newFileRefAt path coverage (WSID 0)
 
 newFileRefAt :: Path -> Word64 -> WSID -> STM FileRef
-newFileRefAt path coverage frontier = do
-    progress <- FileProgress.new coverage frontier (if coverage == 0 then FileProgress.InFlight else FileProgress.Synced) Nothing
+newFileRefAt path coverage frontier = newFileRefWithHeader path coverage frontier frontier
+
+newFileRefWithHeader :: Path -> Word64 -> WSID -> WSID -> STM FileRef
+newFileRefWithHeader path coverage predecessor frontier = do
+    progress <- FileProgress.newWithHeader coverage predecessor frontier (if coverage == 0 then FileProgress.InFlight else FileProgress.Synced) Nothing
     FileRef path <$> STM.newTVar coverage <*> STM.newTVar 0 <*> STM.newTVar False <*> pure progress
 
 data EntrySource = MemorySource !Entry | DiskSource !Entry !FileRef !Word64 !Int

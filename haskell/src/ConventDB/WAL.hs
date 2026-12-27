@@ -117,7 +117,7 @@ start fs directory config apply awaitUnits = do
         mapM_
             ( \file -> case (Recovery.sealed file, reverse (Recovery.scannedRecords file)) of
                 (True, Recovery.RecoveredRecord lastWSID _ _ : _) ->
-                    FilePool.registerRecoveredSealed pool (filePath (Recovery.scannedIndex file)) (Recovery.scannedIndex file) (Recovery.validEnd file) lastWSID
+                    FilePool.registerRecoveredSealed pool (filePath (Recovery.scannedIndex file)) (Recovery.scannedIndex file) (Recovery.validEnd file) (Codec.previousWSID (Recovery.scannedHeader file)) lastWSID
                 _ -> pure ()
             )
             (Recovery.startupSurvivors startup)
@@ -125,12 +125,15 @@ start fs directory config apply awaitUnits = do
         Nothing -> pure Nothing
         Just (index, offset) -> do
             let name = either error id (FS.fileName (Codec.filename index))
-            physicalLast <- case reverse (Recovery.startupSurvivors startup) of
+            (headerPrevious, physicalLast) <- case reverse (Recovery.startupSurvivors startup) of
                 [] -> Exception.throwIO (userError "missing recovered WAL tail")
-                file : _ -> pure $ case reverse (Recovery.scannedRecords file) of
-                    Recovery.RecoveredRecord wsid _ _ : _ -> wsid
-                    [] -> Codec.previousWSID (Recovery.scannedHeader file)
-            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset physicalLast)
+                file : _ -> do
+                    let previous = Codec.previousWSID (Recovery.scannedHeader file)
+                        lastWSID = case reverse (Recovery.scannedRecords file) of
+                            Recovery.RecoveredRecord wsid _ _ : _ -> wsid
+                            [] -> previous
+                    pure (previous, lastWSID)
+            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset headerPrevious physicalLast)
     dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
     let hooks = Metadata.Hooks (Queue.readReclaimed q) (\wsid -> FilePool.setPersisted pool wsid >> Queue.signalReclamation q)
     metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor

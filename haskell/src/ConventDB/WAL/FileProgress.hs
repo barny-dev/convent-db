@@ -6,6 +6,7 @@ module ConventDB.WAL.FileProgress
     , Range (..)
     , Snapshot (..)
     , new
+    , newWithHeader
     , register
     , registerRange
     , written
@@ -33,7 +34,8 @@ data Range = Range
     }
     deriving (Eq, Show)
 data Snapshot = Snapshot
-    { assignedPosition :: !Word64
+    { headerPredecessor :: !WSID
+    , assignedPosition :: !Word64
     , writtenPosition :: !Word64
     , durablePosition :: !Word64
     , writtenWSID :: !WSID
@@ -47,7 +49,10 @@ newtype Progress = Progress (TVar Snapshot)
 
 -- | Recovered progress starts at its validated, already synchronized offset.
 new :: Word64 -> WSID -> Phase -> Maybe Phase -> STM Progress
-new offset frontier header seal = Progress <$> STM.newTVar (Snapshot offset offset offset frontier frontier header seal [])
+new offset frontier = newWithHeader offset frontier frontier
+
+newWithHeader :: Word64 -> WSID -> WSID -> Phase -> Maybe Phase -> STM Progress
+newWithHeader offset predecessor frontier header seal = Progress <$> STM.newTVar (Snapshot predecessor offset offset offset frontier frontier header seal [])
 
 -- | Registration is contiguous and prevents overlapping or overflowing ranges.
 register :: Progress -> Word64 -> Word64 -> Maybe WSID -> Kind -> STM ()

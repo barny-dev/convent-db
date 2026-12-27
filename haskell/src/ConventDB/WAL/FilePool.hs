@@ -243,15 +243,15 @@ maintenance fs directory pool = do
 {- | Attach a fresh executor to a validated and stabilized unsealed tail.
 The header is already durable and must not be rewritten.
 -}
-resumeTail :: FilePool -> Path -> Word64 -> Word64 -> WSID -> STM WriteFile
-resumeTail pool path index offset frontier = do
+resumeTail :: FilePool -> Path -> Word64 -> Word64 -> WSID -> WSID -> STM WriteFile
+resumeTail pool path index offset predecessor frontier = do
     checkFailure pool
     stopped <- STM.readTVar (ending pool)
     when stopped (STM.throwSTM (userError "WAL file pool stopped"))
     when (offset < 36) (STM.throwSTM (userError "invalid recovered WAL append offset"))
     (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
     progress <- STM.newTVar FileExecutor.Synced
-    ref <- Queue.newFileRefAt path offset frontier
+    ref <- Queue.newFileRefWithHeader path offset predecessor frontier
     seal <- STM.newTVar Nothing
     STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
     STM.writeTQueue (assignments pool) assignment
@@ -286,10 +286,10 @@ confirmSeal file = do
         _ -> STM.throwSTM (userError "invalid WAL seal completion")
 
 -- | Install a validated, closed and synchronized recovered sealed file.
-registerRecoveredSealed :: FilePool -> Path -> Word64 -> Word64 -> WSID -> STM ()
-registerRecoveredSealed pool path index coverage lastWSID = do
-    baseRef <- Queue.newFileRefAt path coverage lastWSID
-    registry <- FileProgress.new coverage lastWSID FileProgress.Synced (Just FileProgress.Synced)
+registerRecoveredSealed :: FilePool -> Path -> Word64 -> Word64 -> WSID -> WSID -> STM ()
+registerRecoveredSealed pool path index coverage predecessor lastWSID = do
+    baseRef <- Queue.newFileRefWithHeader path coverage predecessor lastWSID
+    registry <- FileProgress.newWithHeader coverage predecessor lastWSID FileProgress.Synced (Just FileProgress.Synced)
     let ref = baseRef {Queue.fileProgress = registry}
     state <- STM.newTVar (Just (lastWSID, True))
     STM.modifyTVar' (retained pool) (++ [Tracked index path ref Nothing state])

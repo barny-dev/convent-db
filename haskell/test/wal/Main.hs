@@ -280,7 +280,7 @@ main = do
     check "startup forces captured durability" (either (const False) ((== WSID 2) . Metadata.cursorCovered) result)
     resumedFailure <- STM.newTVarIO Nothing
     resumedPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 resumedFailure
-    resumedFile <- STM.atomically (FilePool.resumeTail (Service.handle resumedPool) (walPath 0) 0 88 (WSID 2))
+    resumedFile <- STM.atomically (FilePool.resumeTail (Service.handle resumedPool) (walPath 0) 0 88 (WSID 0) (WSID 2))
     resumedQueue <- Queue.new 2 4 (WSID 2)
     resumedCompletion <- Completion.new 4 (WSID 2) resumedFailure
     resumedDispatch <- Dispatch.newRecovered resumedQueue (Service.handle resumedPool) resumedCompletion (Dispatch.Config 1 1000000 1024) (WSID 2) (Just resumedFile) resumedFailure
@@ -305,7 +305,7 @@ main = do
     _ <- Recovery.finishStartup barrierFS secondStartup (const (pure ())) (const (pure ()))
     sealFailure <- STM.newTVarIO Nothing
     sealPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 sealFailure
-    sealFile <- STM.atomically (FilePool.resumeTail (Service.handle sealPool) (walPath 0) 0 114 (WSID 3))
+    sealFile <- STM.atomically (FilePool.resumeTail (Service.handle sealPool) (walPath 0) 0 114 (WSID 0) (WSID 3))
     sealQueue <- Queue.new 2 4 (WSID 3)
     sealCompletion <- Completion.new 4 (WSID 3) sealFailure
     sealDispatch <- Dispatch.newRecovered sealQueue (Service.handle sealPool) sealCompletion (Dispatch.Config 1 1000000 64) (WSID 3) (Just sealFile) sealFailure
@@ -409,7 +409,7 @@ main = do
     recycleService <- FilePool.new recycleFS FS.root 1 1 4 recycleFailure
     let recyclePool = Service.handle recycleService
     STM.atomically $ do
-        FilePool.registerRecoveredSealed recyclePool recycledOldPath 0 17 (WSID 1)
+        FilePool.registerRecoveredSealed recyclePool recycledOldPath 0 17 (WSID 0) (WSID 1)
         FilePool.setReclaimable recyclePool (WSID 2)
         FilePool.setPersisted recyclePool (WSID 1)
     recycleJoins <-
@@ -428,6 +428,8 @@ main = do
     STM.atomically (FileExecutor.finish (FilePool.fileExecutor freshFile))
     _ <- STM.atomically (FileExecutor.awaitClosed (FilePool.fileExecutor freshFile))
     freshBytes <- FS.readEntireFile recycleFS recycledNewPath
+    freshProgress <- STM.atomically (FileProgress.snapshot (Queue.fileProgress (FilePool.fileRef freshFile)))
+    check "activated file retains header predecessor" (FileProgress.headerPredecessor freshProgress == WSID 1)
     check "recycled header cannot revive stale data" (freshBytes == Codec.encodeHeader (Codec.Header 1 (WSID 1)))
     STM.atomically (FilePool.stop recyclePool)
     recycleJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar recycleJoins)
@@ -483,7 +485,7 @@ main = do
     crashService <- FilePool.new recycleCrashFS walDirectory 1 1 4 crashFailure
     let crashPool = Service.handle crashService
     STM.atomically $ do
-        FilePool.registerRecoveredSealed crashPool (walPath 0) 0 75 (WSID 1)
+        FilePool.registerRecoveredSealed crashPool (walPath 0) 0 75 (WSID 0) (WSID 1)
         FilePool.setReclaimable crashPool (WSID 2)
         FilePool.setPersisted crashPool (WSID 1)
     Simulated.injectFault recycleCrashControl "renameFile" 1 (Simulated.CrashAfter Simulated.PowerLoss)
@@ -1051,3 +1053,7 @@ main = do
     check "metadata capture WAL stops" (case captureStopped of Just () -> True; Nothing -> False)
     captureJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar captureJoins)
     check "metadata capture workers joined" (maybe False (all (either (const False) (const True))) captureJoined)
+    recoveredProgress <- STM.atomically (FileProgress.newWithHeader 88 (WSID 4) (WSID 6) FileProgress.Synced Nothing)
+    STM.atomically (FileProgress.register recoveredProgress 88 26 (Just (WSID 7)) FileProgress.Records >> FileProgress.written recoveredProgress 88 >> FileProgress.synced recoveredProgress 88)
+    recoveredSnapshot <- STM.atomically (FileProgress.snapshot recoveredProgress)
+    check "header predecessor survives recovered progress" (FileProgress.headerPredecessor recoveredSnapshot == WSID 4 && FileProgress.durableWSID recoveredSnapshot == WSID 7)
