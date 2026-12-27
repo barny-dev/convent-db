@@ -881,6 +881,72 @@ main = do
         check "consumer WAL stopped" (case consumerStopped of Just () -> True; Nothing -> False)
         consumerJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar consumerJoins)
         check "consumer workers joined" (maybe False (all (either (const False) (const True))) consumerJoined)
+    forM_ [(Simulated.ProcessCrash, False, WSID 2), (Simulated.PowerLoss, False, WSID 1), (Simulated.PowerLoss, True, WSID 2)] $ \(crashKind, afterSync, recoveredFrontier) -> do
+        (runtimeFS, runtimeControl) <- Simulated.newSimulatedFS
+        Metadata.createReclamation runtimeFS
+        FS.createDirectory runtimeFS walDirectory
+        operationLock <- MVar.newMVar ()
+        targetHandle <- MVar.newEmptyMVar
+        let runtimeWrite file offset bytes = MVar.withMVar operationLock $ \_ -> do
+                FS.writeAt runtimeFS file offset bytes
+                case Codec.decodeRecord bytes of
+                    Right (Codec.Ordinary (WSID 2) _ _, _) -> MVar.putMVar targetHandle file
+                    _ -> pure ()
+            runtimeSync file = MVar.withMVar operationLock $ \_ -> do
+                target <- MVar.tryReadMVar targetHandle
+                when (target == Just file)
+                    $ Simulated.injectFault runtimeControl "syncFile" 1
+                    $ if afterSync then Simulated.CrashAfter crashKind else Simulated.CrashBefore crashKind
+                FS.syncFile runtimeFS file
+            runtimeBackend = runtimeFS {FS.writeAt = runtimeWrite, FS.syncFile = runtimeSync}
+            runtimeConfig = WAL.defaultConfig {WAL.preparedFiles = 0, WAL.maxBatchEntries = 1}
+        runtimeService <- WAL.start runtimeBackend walDirectory runtimeConfig (const (pure ())) (const (pure ()))
+        let runtimeWAL = Service.handle runtimeService
+        runtimeJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers runtimeService)
+        firstRuntime <- WAL.submit runtimeWAL 1 (const "\x01") (const (pure ()))
+        firstRuntimeDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable runtimeWAL (WSID 1)))
+        check "acknowledged runtime entry durable before crash" (firstRuntime == WAL.Submitted (WSID 1) && case firstRuntimeDurable of Just () -> True; Nothing -> False)
+        secondRuntime <- WAL.submit runtimeWAL 1 (const "\x02") (const (pure ()))
+        check "interrupted runtime entry admitted" (secondRuntime == WAL.Submitted (WSID 2))
+        failedRuntime <- Timeout.timeout 5000000 (Exception.try (STM.atomically (WAL.awaitDurable runtimeWAL (WSID 2))) :: IO (Either SomeException ()))
+        check "runtime crash prevents durability acknowledgement" (case failedRuntime of Just (Left _) -> True; _ -> False)
+        runtimeJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar runtimeJoins)
+        check "interrupted runtime workers joined before restart" (case runtimeJoined of Just _ -> True; Nothing -> False)
+        Simulated.restart runtimeControl
+        replayedRuntime <- MVar.newMVar []
+        restartedService <- WAL.start runtimeFS walDirectory runtimeConfig (\(Recovery.RecoveredRecord wsid _ _) -> MVar.modifyMVar_ replayedRuntime (pure . (++ [wsid]))) (const (pure ()))
+        replayedEntries <- MVar.readMVar replayedRuntime
+        check "runtime recovery yields validated prefix" (replayedEntries == if recoveredFrontier == WSID 1 then [WSID 1] else [WSID 1, WSID 2])
+        let restartedWAL = Service.handle restartedService
+        persistedRuntime <- STM.atomically (WAL.readPersisted restartedWAL)
+        check "startup persists recovered reclamation" (persistedRuntime == recoveredFrontier)
+        restartedJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers restartedService)
+        let nextRuntime = case recoveredFrontier of WSID n -> WSID (n + 1)
+        resumedRuntime <- WAL.submit restartedWAL 1 (const "\x03") (const (pure ()))
+        check "runtime recovery resumes WSID allocation" (resumedRuntime == WAL.Submitted nextRuntime)
+        resumedDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable restartedWAL nextRuntime))
+        check "runtime recovery accepts subsequent durable work" (case resumedDurable of Just () -> True; Nothing -> False)
+        STM.atomically (WAL.requestStop restartedWAL)
+        restartedStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped restartedWAL))
+        check "restarted runtime stops" (case restartedStopped of Just () -> True; Nothing -> False)
+        restartedJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar restartedJoins)
+        check "restarted runtime workers joined" (maybe False (all (either (const False) (const True))) restartedJoined)
+        afterRuntimeRestart <- Recovery.prepareStartup runtimeFS walDirectory
+        check "rejected suffix does not return on subsequent startup" (Recovery.startupRecords afterRuntimeRestart == [Recovery.RecoveredRecord nextRuntime 1 "\x03"])
     let cleanupFaults =
             [ ("removeFile", 3, Simulated.CrashBefore Simulated.PowerLoss)
             , ("removeFile", 3, Simulated.CrashAfter Simulated.PowerLoss)
