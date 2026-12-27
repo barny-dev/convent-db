@@ -14,6 +14,7 @@ module ConventDB.WAL.FilePool
     , confirmSeal
     , registerRecoveredSealed
     , awaitRetired
+    , attachQueue
     ) where
 
 import Control.Concurrent.STM (STM, TVar)
@@ -38,7 +39,7 @@ import Numeric.Natural (Natural)
 data Prepared = Prepared !Word64 !Path
 
 data Tracked = Tracked !Word64 !Path !FileRef !(Maybe FileExecutor) !(TVar (Maybe (WSID, Bool)))
-data Maintenance = Provision !Word64 | Retire !Tracked !(Maybe Word64)
+data Maintenance = Provision !Word64 | Retire !Tracked !(Maybe Word64) | Replenish !Queue.Queue
 
 data FilePool = FilePool
     { prepared :: !(TVar [Prepared])
@@ -52,6 +53,7 @@ data FilePool = FilePool
     , retained :: !(TVar [Tracked])
     , reclaimable :: !(TVar WSID)
     , persisted :: !(TVar WSID)
+    , stagingQueue :: !(TVar (Maybe Queue.Queue))
     }
 
 data WriteFile = WriteFile
@@ -79,7 +81,8 @@ newWithNext fs directory first reserveCount bound failure
         retainedFiles <- STM.newTVarIO []
         q <- STM.newTVarIO (WSID 0)
         p <- STM.newTVarIO (WSID 0)
-        let pool = FilePool files index reserveCount wanted queue stopped failure bound retainedFiles q p
+        staging <- STM.newTVarIO Nothing
+        let pool = FilePool files index reserveCount wanted queue stopped failure bound retainedFiles q p staging
         pure $
             Service
                 pool
@@ -162,9 +165,10 @@ maintenance fs directory pool = do
         action <- STM.atomically $ do
             checkFailure pool
             stopped <- STM.readTVar (ending pool)
-            if stopped then pure Nothing else Just <$> (retire `STM.orElse` provision)
+            if stopped then pure Nothing else Just <$> (retire `STM.orElse` provision `STM.orElse` replenishQueue)
         case action of
             Nothing -> pure ()
+            Just (Replenish staging) -> Queue.replenishIfNeeded staging >> loop
             Just (Provision index) -> do
                 let path = filePath index
                 Exception.mask $ \restore -> do
@@ -207,6 +211,14 @@ maintenance fs directory pool = do
             Just i -> do
                 STM.check (wanted || length files < reserveTarget pool)
                 pure (Provision i)
+    replenishQueue = do
+        staging <- STM.readTVar (stagingQueue pool)
+        case staging of
+            Nothing -> STM.retry
+            Just q -> do
+                needed <- Queue.needsReserve q
+                STM.check needed
+                pure (Replenish q)
     retire = do
         files <- STM.readTVar (retained pool)
         case files of
@@ -284,3 +296,11 @@ awaitRetired pool index = do
     checkFailure pool
     files <- STM.readTVar (retained pool)
     STM.check (all (\(Tracked i _ _ _ _) -> i /= index) files)
+
+-- | The serial maintenance worker also replenishes staging reserve blocks.
+attachQueue :: FilePool -> Queue.Queue -> STM ()
+attachQueue pool q = do
+    existing <- STM.readTVar (stagingQueue pool)
+    case existing of
+        Nothing -> STM.writeTVar (stagingQueue pool) (Just q)
+        Just _ -> STM.throwSTM (userError "WAL staging queue already attached")

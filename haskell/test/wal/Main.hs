@@ -494,3 +494,31 @@ main = do
     recoveredAfterRecycle <- Recovery.prepareStartup recycleCrashFS walDirectory
     crashNames <- FS.listDirectory recycleCrashFS walDirectory
     check "interrupted recycle cannot revive stale history" (Recovery.startupDurability recoveredAfterRecycle == WSID 1 && null crashNames)
+    (reserveFS, _) <- Simulated.newSimulatedFS
+    reserveFailure <- STM.newTVarIO Nothing
+    reserveService <- FilePool.new reserveFS FS.root 0 0 2 reserveFailure
+    reserveQueue <- Queue.new 1 4 (WSID 0)
+    _ <- Queue.submit reserveQueue 1 (const "\x01") (const (pure ()))
+    _ <- Queue.submit reserveQueue 1 (const "\x01") (const (pure ()))
+    reserveWait <- Queue.submit reserveQueue 1 (const "\x01") (const (pure ()))
+    check "reserve exhausts below capacity" (reserveWait == Queue.AwaitReserve)
+    reserveWake <- STM.newEmptyTMVarIO
+    reserveReady <- STM.atomically $ do
+        FilePool.attachQueue (Service.handle reserveService) reserveQueue
+        Queue.registerCapacityWakeup reserveQueue reserveWake
+    check "reserve waiter is registered" (not reserveReady)
+    reserveJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers reserveService)
+    reserveSignal <- Timeout.timeout 5000000 (STM.atomically (STM.takeTMVar reserveWake))
+    check "maintenance replenishes and wakes" (case reserveSignal of Just () -> True; Nothing -> False)
+    afterReserve <- Queue.submit reserveQueue 1 (const "\x01") (const (pure ()))
+    check "submission continues after replenishment" (afterReserve == Queue.Submitted (WSID 3))
+    STM.atomically (FilePool.stop (Service.handle reserveService))
+    reserveJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar reserveJoins)
+    check "reserve maintenance workers joined" (maybe False (all (either (const False) (const True))) reserveJoined)

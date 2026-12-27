@@ -7,6 +7,7 @@ module ConventDB.WAL.Queue
     , submit
     , replenish
     , replenishIfNeeded
+    , needsReserve
     , registerCapacityWakeup
     , readAdmission
     , takeDispatch
@@ -42,7 +43,7 @@ import Data.Array (Array, (!))
 import Data.Array qualified as Array
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 
@@ -469,11 +470,16 @@ commitDispatchThrough q target = do
 -- | Allocate reserve capacity outside submission only when below its target.
 replenishIfNeeded :: Queue -> IO ()
 replenishIfNeeded q = do
-    needed <- STM.atomically $ do
-        blocks <- STM.readTVar (reserve q)
-        n <- STM.readTVar (count q)
-        pure (null blocks && n < capacity q)
+    needed <- STM.atomically (needsReserve q)
     when needed (replenish q)
+
+needsReserve :: Queue -> STM Bool
+needsReserve q = do
+    blocks <- STM.readTVar (reserve q)
+    n <- STM.readTVar (count q)
+    closed <- STM.readTVar (admissionsClosed q)
+    failed <- STM.readTVar (failure q)
+    pure (null blocks && n < capacity q && not closed && isNothing failed)
 
 -- | Record exact physical locations in the same transaction as dispatch.
 assignLocations :: Queue -> [(WSID, FileRef, Word64, Int)] -> STM ()

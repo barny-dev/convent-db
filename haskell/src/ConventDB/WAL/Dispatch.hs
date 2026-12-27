@@ -58,6 +58,7 @@ newRecovered q p c cfg predecessor recovered failed
     | batchCount cfg <= 0 || batchDelayMicros cfg <= 0 || fileSizeTarget cfg == 0 =
         Exception.throwIO (userError "invalid WAL dispatch configuration")
     | otherwise = do
+        STM.atomically (FilePool.attachQueue p q)
         stopVar <- STM.newTVarIO False
         dispatcherResult <- STM.newEmptyTMVarIO
         completionResult <- STM.newEmptyTMVarIO
@@ -163,7 +164,6 @@ startDispatch d active predecessor = case active of
 
 dispatchLoop :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
 dispatchLoop d active predecessor = do
-    Queue.replenishIfNeeded (queue d)
     batch <- nextBatch d
     case batch of
         Nothing -> do
