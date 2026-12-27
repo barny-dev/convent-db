@@ -17,6 +17,7 @@ module ConventDB.WAL
     , status
     , awaitDurable
     , reportReadDurable
+    , withRange
     , acquireRange
     , release
     , readPersisted
@@ -193,7 +194,9 @@ reportReadDurable wal suid upper = do
     pure ()
 
 {- | Atomically pin the selected slots and files, then resolve durable payloads.
-The returned lease must be released after the caller finishes with the data.
+Prefer 'withRange'. Callers of this raw interface must mask asynchronous
+exceptions across acquisition and installation of a cleanup handler, and
+release the returned lease after the last use of the data.
 -}
 acquireRange :: WAL -> Word64 -> WSID -> WSID -> IO ([Queue.Entry], Queue.Lease)
 acquireRange wal suid lower upper = Exception.mask $ \restore -> do
@@ -206,7 +209,7 @@ acquireRange wal suid lower upper = Exception.mask $ \restore -> do
         Left e -> do
             STM.atomically $ do
                 Queue.release lease
-                case Exception.fromException e :: Maybe Exception.AsyncException of
+                case Exception.fromException e :: Maybe Exception.SomeAsyncException of
                     Just _ -> pure ()
                     Nothing -> do
                         current <- STM.readTVar (failure wal)
@@ -225,6 +228,14 @@ acquireRange wal suid lower upper = Exception.mask $ \restore -> do
                 | wsid == Queue.entryWSID entry && target == Queue.entrySUID entry && count == len ->
                     pure (entry {Queue.entryFrame = bytes})
             _ -> Exception.throwIO (userError "invalid durable WAL record during retrieval")
+
+-- | Keep the selected entries protected for the duration of the consumer.
+withRange :: WAL -> Word64 -> WSID -> WSID -> ([Queue.Entry] -> IO a) -> IO a
+withRange wal suid lower upper action =
+    Exception.bracket
+        (acquireRange wal suid lower upper)
+        (STM.atomically . Queue.release . snd)
+        (action . fst)
 
 release :: Queue.Lease -> STM ()
 release = Queue.release

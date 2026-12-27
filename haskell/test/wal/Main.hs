@@ -2,7 +2,7 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkFinally, killThread, yield)
+import Control.Concurrent (forkFinally, killThread, throwTo, yield)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
@@ -37,6 +37,12 @@ import System.Directory qualified as Directory
 import System.FilePath qualified as FilePath
 import System.Posix.Process (getProcessID)
 import System.Timeout qualified as Timeout
+
+data TestCancellation = TestCancellation deriving (Show)
+
+instance Exception.Exception TestCancellation where
+    toException = Exception.asyncExceptionToException
+    fromException = Exception.asyncExceptionFromException
 
 hex :: String -> ByteString.ByteString
 hex [] = ByteString.empty
@@ -344,6 +350,10 @@ main = do
     durableFacade <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable facade (WSID 1)))
     check "facade durability" (case durableFacade of Just () -> True; Nothing -> False)
     let Right ordinaryFrame = Codec.encodeRecord (WSID 1) 7 "\x01"
+    bracketed <- WAL.withRange facade 7 (WSID 0) (WSID 1) (pure . map WAL.entryWSID)
+    check "bracketed retrieval returns entries" (bracketed == [WSID 1])
+    consumerFailure <- Exception.try (WAL.withRange facade 7 (WSID 0) (WSID 1) (const (Exception.throwIO (userError "consumer failure")))) :: IO (Either SomeException ())
+    check "bracketed retrieval propagates consumer failure" (either (const True) (const False) consumerFailure)
     (retrievedFacade, facadeLease) <- WAL.acquireRange facade 7 (WSID 0) (WSID 1)
     check "durable payload recovered from disk" (map WAL.entryWSID retrievedFacade == [WSID 1] && map WAL.entryFrame retrievedFacade == [ordinaryFrame])
     STM.atomically (WAL.reportReadDurable facade 7 (WSID 1))
@@ -761,49 +771,50 @@ main = do
     check "retrieval race WAL stopped" (case raceStopped of Just () -> True; Nothing -> False)
     raceJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar raceJoins)
     check "retrieval race workers joined" (maybe False (all (either (const False) (const True))) raceJoined)
-    (cancelReadFS, _) <- Simulated.newSimulatedFS
-    Metadata.createReclamation cancelReadFS
-    FS.createDirectory cancelReadFS walDirectory
-    cancelReadEntered <- MVar.newEmptyMVar
-    cancelReadGate <- MVar.newEmptyMVar
-    cancelRetired <- MVar.newEmptyMVar
-    let cancelRead file offset len = do
-            when (offset == Offset 36 && len == 26) (MVar.putMVar cancelReadEntered () >> MVar.takeMVar cancelReadGate)
-            FS.readAt cancelReadFS file offset len
-        cancelRemove filePath = do
-            FS.removeFile cancelReadFS filePath
-            when (filePath == walPath 0) (MVar.putMVar cancelRetired ())
-        cancelBackend = cancelReadFS {FS.readAt = cancelRead, FS.removeFile = cancelRemove}
-    cancelService <- WAL.start cancelBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
-    let cancelWAL = Service.handle cancelService
-    cancelJoins <-
-        mapM
-            ( \worker -> do
-                doneVar <- MVar.newEmptyMVar
-                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
-                pure doneVar
-            )
-            (Service.workers cancelService)
-    _ <- WAL.submit cancelWAL 1 (const "\x01") (const (pure ()))
-    _ <- WAL.submit cancelWAL 1 (const "\x02") (const (pure ()))
-    cancelReadDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable cancelWAL (WSID 2)))
-    check "cancellation race setup durable" (case cancelReadDurable of Just () -> True; Nothing -> False)
-    cancelledReadResult <- MVar.newEmptyMVar
-    blockedReader <- forkFinally (WAL.acquireRange cancelWAL 1 (WSID 0) (WSID 1)) (MVar.putMVar cancelledReadResult)
-    blockedRead <- Timeout.timeout 5000000 (MVar.takeMVar cancelReadEntered)
-    check "reader reached gated disk read" (case blockedRead of Just () -> True; Nothing -> False)
-    killThread blockedReader
-    readerCancelled <- Timeout.timeout 5000000 (MVar.takeMVar cancelledReadResult)
-    check "reader cancellation completes" (case readerCancelled of Just (Left _) -> True; _ -> False)
-    STM.atomically (WAL.reportReadDurable cancelWAL 1 (WSID 2))
-    cancelPersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted cancelWAL >>= STM.check . (>= WSID 2)))
-    cancelRetirement <- Timeout.timeout 5000000 (MVar.takeMVar cancelRetired)
-    check "cancelled reader releases file protection" (case (cancelPersisted, cancelRetirement) of (Just (), Just ()) -> True; _ -> False)
-    STM.atomically (WAL.requestStop cancelWAL)
-    cancelStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped cancelWAL))
-    check "reader cancellation leaves WAL usable" (case cancelStopped of Just () -> True; Nothing -> False)
-    cancelJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar cancelJoins)
-    check "reader cancellation workers joined" (maybe False (all (either (const False) (const True))) cancelJoined)
+    forM_ [False, True] $ \customCancellation -> do
+        (cancelReadFS, _) <- Simulated.newSimulatedFS
+        Metadata.createReclamation cancelReadFS
+        FS.createDirectory cancelReadFS walDirectory
+        cancelReadEntered <- MVar.newEmptyMVar
+        cancelReadGate <- MVar.newEmptyMVar
+        cancelRetired <- MVar.newEmptyMVar
+        let cancelRead file offset len = do
+                when (offset == Offset 36 && len == 26) (MVar.putMVar cancelReadEntered () >> MVar.takeMVar cancelReadGate)
+                FS.readAt cancelReadFS file offset len
+            cancelRemove filePath = do
+                FS.removeFile cancelReadFS filePath
+                when (filePath == walPath 0) (MVar.putMVar cancelRetired ())
+            cancelBackend = cancelReadFS {FS.readAt = cancelRead, FS.removeFile = cancelRemove}
+        cancelService <- WAL.start cancelBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
+        let cancelWAL = Service.handle cancelService
+        cancelJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers cancelService)
+        _ <- WAL.submit cancelWAL 1 (const "\x01") (const (pure ()))
+        _ <- WAL.submit cancelWAL 1 (const "\x02") (const (pure ()))
+        cancelReadDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable cancelWAL (WSID 2)))
+        check "cancellation race setup durable" (case cancelReadDurable of Just () -> True; Nothing -> False)
+        cancelledReadResult <- MVar.newEmptyMVar
+        blockedReader <- forkFinally (WAL.acquireRange cancelWAL 1 (WSID 0) (WSID 1)) (MVar.putMVar cancelledReadResult)
+        blockedRead <- Timeout.timeout 5000000 (MVar.takeMVar cancelReadEntered)
+        check "reader reached gated disk read" (case blockedRead of Just () -> True; Nothing -> False)
+        if customCancellation then throwTo blockedReader TestCancellation else killThread blockedReader
+        readerCancelled <- Timeout.timeout 5000000 (MVar.takeMVar cancelledReadResult)
+        check "reader cancellation completes" (case readerCancelled of Just (Left _) -> True; _ -> False)
+        STM.atomically (WAL.reportReadDurable cancelWAL 1 (WSID 2))
+        cancelPersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted cancelWAL >>= STM.check . (>= WSID 2)))
+        cancelRetirement <- Timeout.timeout 5000000 (MVar.takeMVar cancelRetired)
+        check "cancelled reader releases file protection" (case (cancelPersisted, cancelRetirement) of (Just (), Just ()) -> True; _ -> False)
+        STM.atomically (WAL.requestStop cancelWAL)
+        cancelStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped cancelWAL))
+        check "reader cancellation leaves WAL usable" (case cancelStopped of Just () -> True; Nothing -> False)
+        cancelJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar cancelJoins)
+        check "reader cancellation workers joined" (maybe False (all (either (const False) (const True))) cancelJoined)
     let cleanupFaults =
             [ ("removeFile", 3, Simulated.CrashBefore Simulated.PowerLoss)
             , ("removeFile", 3, Simulated.CrashAfter Simulated.PowerLoss)
