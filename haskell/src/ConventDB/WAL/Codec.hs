@@ -55,9 +55,10 @@ encodeHeader (Header index previous) = withCRC $ strictPut $ do
 decodeHeader :: Word64 -> ByteString -> Either DecodeError Header
 decodeHeader expected bytes
     | ByteString.length bytes /= 36 = Left InvalidHeader
-    | magic /= "CVDBWAL\0" || index /= expected || reserved /= 0 = Left InvalidHeader
+    | magic /= "CVDBWAL\0" || index /= expected = Left InvalidHeader
     | check /= CRC32C.crc32c (ByteString.take 32 bytes) = Left InvalidHeader
     | version /= 1 = Left (UnsupportedVersion version)
+    | reserved /= 0 = Left InvalidHeader
     | otherwise = Right (Header index (WSID previous))
   where
     (magic, version, index, reserved, previous, check) = Get.runGet fields (ByteString.Lazy.fromStrict bytes)

@@ -443,8 +443,18 @@ main = do
     (versionFS, _) <- Simulated.newSimulatedFS
     let versionPath index = FS.root FS.</> either error id (FS.fileName (Codec.filename index))
         supportedHeader = Codec.encodeHeader (Codec.Header 5 (WSID 0))
-        unsupportedPrefix = ByteString.take 8 supportedHeader <> "\x02\x00\x00\x00" <> ByteString.take 20 (ByteString.drop 12 supportedHeader)
-        unsupportedHeader = unsupportedPrefix <> checksum unsupportedPrefix
+        makeHeader version reserved =
+            let prefix = ByteString.take 8 supportedHeader <> version <> ByteString.take 8 (ByteString.drop 12 supportedHeader) <> reserved <> ByteString.take 8 (ByteString.drop 24 supportedHeader)
+             in prefix <> checksum prefix
+        zero = "\x00\x00\x00\x00"
+        nonzero = "\x01\x00\x00\x00"
+        v1 = "\x01\x00\x00\x00"
+        v2 = "\x02\x00\x00\x00"
+        unsupportedHeader = makeHeader v2 nonzero
+    check "supported header accepts zero reserved" (Codec.decodeHeader 5 (makeHeader v1 zero) == Right (Codec.Header 5 (WSID 0)))
+    check "supported header rejects nonzero reserved" (Codec.decodeHeader 5 (makeHeader v1 nonzero) == Left Codec.InvalidHeader)
+    check "unsupported header with zero reserved" (Codec.decodeHeader 5 (makeHeader v2 zero) == Left (Codec.UnsupportedVersion 2))
+    check "unsupported header with nonzero reserved" (Codec.decodeHeader 5 unsupportedHeader == Left (Codec.UnsupportedVersion 2))
     earlyInvalid <- FS.openFile versionFS (versionPath 0) CreateNew
     FS.writeAt versionFS earlyInvalid (Offset 0) "invalid"
     FS.closeFile versionFS earlyInvalid
@@ -455,6 +465,9 @@ main = do
     check "unsupported version beyond invalid prefix is fatal" (versionResult == Left (Recovery.UnsupportedWALVersion 5 2))
     stillPresent <- FS.listDirectory versionFS FS.root
     check "version preflight is read-only" (length stillPresent == 2)
+    earlyBytes <- FS.readEntireFile versionFS (versionPath 0)
+    lateBytes <- FS.readEntireFile versionFS (versionPath 5)
+    check "version preflight preserves file contents" (earlyBytes == "invalid" && lateBytes == unsupportedHeader)
     (stabilizeFS, stabilizeControl) <- Simulated.newSimulatedFS
     Metadata.createReclamation stabilizeFS
     FS.createDirectory stabilizeFS walDirectory
