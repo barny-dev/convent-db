@@ -1,0 +1,88 @@
+-- | Synchronized logical progress for one physical WAL file.
+module ConventDB.WAL.FileProgress
+    ( Progress
+    , Kind (..)
+    , Phase (..)
+    , Range (..)
+    , Snapshot (..)
+    , new
+    , register
+    , written
+    , synced
+    , snapshot
+    ) where
+
+import Control.Concurrent.STM (STM, TVar)
+import Control.Concurrent.STM qualified as STM
+import Control.Monad (unless, when)
+import ConventDB.WSID (WSID)
+import Data.Word (Word64)
+
+data Kind = Header | Records | Seal deriving (Eq, Show)
+data Phase = InFlight | Written | Synced deriving (Eq, Ord, Show)
+data Range = Range
+    { rangeStart :: !Word64
+    , rangeEnd :: !Word64
+    , rangeWSID :: !(Maybe WSID)
+    , rangeKind :: !Kind
+    , rangePhase :: !Phase
+    }
+    deriving (Eq, Show)
+data Snapshot = Snapshot
+    { assignedPosition :: !Word64
+    , writtenPosition :: !Word64
+    , durablePosition :: !Word64
+    , writtenWSID :: !WSID
+    , durableWSID :: !WSID
+    , headerPhase :: !Phase
+    , sealPhase :: !(Maybe Phase)
+    , ranges :: ![Range]
+    }
+    deriving (Eq, Show)
+newtype Progress = Progress (TVar Snapshot)
+
+-- | Recovered progress starts at its validated, already synchronized offset.
+new :: Word64 -> WSID -> Phase -> Maybe Phase -> STM Progress
+new offset frontier header seal = Progress <$> STM.newTVar (Snapshot offset offset offset frontier frontier header seal [])
+
+-- | Registration is contiguous and prevents overlapping or overflowing ranges.
+register :: Progress -> Word64 -> Word64 -> Maybe WSID -> Kind -> STM ()
+register (Progress state) start lengthBytes wsid kind = do
+    s <- STM.readTVar state
+    when (lengthBytes == 0 || start /= assignedPosition s || toInteger start + toInteger lengthBytes > toInteger (maxBound :: Word64)) $
+        STM.throwSTM (userError "invalid WAL file range")
+    when (sealPhase s /= Nothing) (STM.throwSTM (userError "WAL file already sealed"))
+    let end = start + lengthBytes
+        r = Range start end wsid kind InFlight
+        header = if kind == Header then InFlight else headerPhase s
+        seal = if kind == Seal then Just InFlight else Nothing
+    STM.writeTVar state s {assignedPosition = end, headerPhase = header, sealPhase = seal, ranges = ranges s ++ [r]}
+
+written :: Progress -> Word64 -> STM ()
+written p start = advance p start InFlight Written
+
+synced :: Progress -> Word64 -> STM ()
+synced p start = advance p start Written Synced
+
+advance :: Progress -> Word64 -> Phase -> Phase -> STM ()
+advance (Progress state) start expected target = do
+    s <- STM.readTVar state
+    let (before, matching) = break ((== start) . rangeStart) (ranges s)
+    case matching of
+        [] -> STM.throwSTM (userError "unknown WAL file range")
+        r : after -> do
+            unless (rangePhase r == expected) (STM.throwSTM (userError "invalid WAL file progress transition"))
+            let position = if target == Written then writtenPosition s else durablePosition s
+            unless (rangeStart r == position) (STM.throwSTM (userError "noncontiguous WAL file completion"))
+            let newRange = r {rangePhase = target}
+                header = if rangeKind r == Header then target else headerPhase s
+                seal = if rangeKind r == Seal then Just target else sealPhase s
+                frontier old = maybe old id (rangeWSID r)
+                updated =
+                    if target == Written
+                        then s {writtenPosition = rangeEnd r, writtenWSID = frontier (writtenWSID s)}
+                        else s {durablePosition = rangeEnd r, durableWSID = frontier (durableWSID s)}
+            STM.writeTVar state updated {headerPhase = header, sealPhase = seal, ranges = before ++ newRange : after}
+
+snapshot :: Progress -> STM Snapshot
+snapshot (Progress state) = STM.readTVar state

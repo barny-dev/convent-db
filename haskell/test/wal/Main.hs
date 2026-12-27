@@ -21,6 +21,7 @@ import ConventDB.WAL.Completion qualified as Completion
 import ConventDB.WAL.Dispatch qualified as Dispatch
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool qualified as FilePool
+import ConventDB.WAL.FileProgress qualified as FileProgress
 import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WAL.Recovery qualified as Recovery
 import ConventDB.WSID (WSID (WSID))
@@ -899,3 +900,16 @@ main = do
     check "backlog dispatcher stops" (case stoppedBacklog of Just () -> True; Nothing -> False)
     joinedBacklog <- Timeout.timeout 5000000 (mapM MVar.takeMVar backlogJoins)
     check "backlog workers join" (maybe False (all (either (const False) (const True))) joinedBacklog)
+    progressRegistry <- STM.atomically (FileProgress.new 36 (WSID 0) FileProgress.Synced Nothing)
+    STM.atomically (FileProgress.register progressRegistry 36 26 (Just (WSID 1)) FileProgress.Records)
+    overlap <- Exception.try (STM.atomically (FileProgress.register progressRegistry 36 26 (Just (WSID 2)) FileProgress.Records)) :: IO (Either SomeException ())
+    STM.atomically (FileProgress.written progressRegistry 36)
+    writtenState <- STM.atomically (FileProgress.snapshot progressRegistry)
+    check "file written progress is distinct from durability" (either (const True) (const False) overlap && FileProgress.writtenPosition writtenState == 62 && FileProgress.durablePosition writtenState == 36 && FileProgress.writtenWSID writtenState == WSID 1 && FileProgress.durableWSID writtenState == WSID 0)
+    STM.atomically (FileProgress.synced progressRegistry 36)
+    STM.atomically (FileProgress.register progressRegistry 62 13 Nothing FileProgress.Seal)
+    STM.atomically (FileProgress.written progressRegistry 62)
+    sealWritten <- STM.atomically (FileProgress.snapshot progressRegistry)
+    STM.atomically (FileProgress.synced progressRegistry 62)
+    sealSynced <- STM.atomically (FileProgress.snapshot progressRegistry)
+    check "file seal has distinct written and durable states" (FileProgress.sealPhase sealWritten == Just FileProgress.Written && FileProgress.sealPhase sealSynced == Just FileProgress.Synced && FileProgress.durablePosition sealSynced == 75)
