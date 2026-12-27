@@ -7,7 +7,7 @@ import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.FS (Offset (Offset), OpenMode (CreateNew))
 import ConventDB.FS qualified as FS
@@ -652,3 +652,44 @@ main = do
     _ <- STM.atomically (Completion.advanceOne boundedCompletion)
     acceptedAfterCompletion <- STM.atomically ((Completion.register boundedCompletion boundedExecutor boundedSecond (Just (WSID 2)) >> pure True) `STM.orElse` pure False)
     check "in-flight bound releases only after ordered completion" (blockedByLimit && acceptedAfterCompletion)
+    (gatedFS, _) <- Simulated.newSimulatedFS
+    gatedCount <- MVar.newMVar (0 :: Int)
+    firstWriteEntered <- MVar.newEmptyMVar
+    allowFirstWrite <- MVar.newEmptyMVar
+    laterWriteFinished <- MVar.newEmptyMVar
+    let gatedWrite file offset bytes = do
+            number <-
+                if not (ByteString.null bytes) && ByteString.head bytes == 0x21
+                    then MVar.modifyMVar gatedCount (\n -> pure (n + 1, n + 1))
+                    else pure 0
+            when (number == 1) (MVar.putMVar firstWriteEntered () >> MVar.takeMVar allowFirstWrite)
+            FS.writeAt gatedFS file offset bytes
+            when (number == 2) (MVar.putMVar laterWriteFinished ())
+        controlledFS = gatedFS {FS.writeAt = gatedWrite}
+    gatedFailure <- STM.newTVarIO Nothing
+    gatedQueue <- Queue.new 2 4 (WSID 0)
+    gatedPoolService <- FilePool.new controlledFS FS.root 0 1 4 gatedFailure
+    gatedCompletion <- Completion.new 4 (WSID 0) gatedFailure
+    gatedDispatch <- Dispatch.new gatedQueue (Service.handle gatedPoolService) gatedCompletion (Dispatch.Config 1 1000000 62) (WSID 0) gatedFailure
+    gatedJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers gatedPoolService ++ Service.workers gatedDispatch)
+    _ <- Queue.submit gatedQueue 1 (const "\x01") (const (pure ()))
+    _ <- Queue.submit gatedQueue 1 (const "\x02") (const (pure ()))
+    firstEntered <- Timeout.timeout 5000000 (MVar.takeMVar firstWriteEntered)
+    laterFinished <- Timeout.timeout 5000000 (MVar.takeMVar laterWriteFinished)
+    beforeEarlier <- STM.atomically (Completion.readDurable gatedCompletion)
+    check "batch count dispatches successor while predecessor is blocked" (case (firstEntered, laterFinished) of (Just (), Just ()) -> beforeEarlier == WSID 0; _ -> False)
+    MVar.putMVar allowFirstWrite ()
+    gatedDurable <- Timeout.timeout 5000000 (STM.atomically (Completion.awaitDurable gatedCompletion (WSID 2)))
+    check "ordered completion crosses rollover after predecessor" (case gatedDurable of Just () -> True; Nothing -> False)
+    STM.atomically (Dispatch.requestStop (Service.handle gatedDispatch))
+    gatedStopped <- Timeout.timeout 5000000 (STM.atomically (Dispatch.awaitStopped (Service.handle gatedDispatch)))
+    check "gated dispatcher stops" (case gatedStopped of Just () -> True; Nothing -> False)
+    gatedJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar gatedJoins)
+    check "gated dispatcher workers joined" (maybe False (all (either (const False) (const True))) gatedJoined)
