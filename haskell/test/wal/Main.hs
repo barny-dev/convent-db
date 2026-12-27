@@ -267,3 +267,51 @@ main = do
     done <- Timeout.timeout 5000000 (MVar.takeMVar finished)
     result <- maybe (error "startup completion timed out") pure done
     check "startup forces captured durability" (either (const False) ((== WSID 2) . Metadata.cursorCovered) result)
+    resumedFailure <- STM.newTVarIO Nothing
+    resumedPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 resumedFailure
+    resumedFile <- STM.atomically (FilePool.resumeTail (Service.handle resumedPool) (walPath 0) 0 88)
+    resumedQueue <- Queue.new 2 4 (WSID 2)
+    resumedCompletion <- Completion.new 4 (WSID 2) resumedFailure
+    resumedDispatch <- Dispatch.newRecovered resumedQueue (Service.handle resumedPool) resumedCompletion (Dispatch.Config 1 1000000 1024) (WSID 2) (Just resumedFile) resumedFailure
+    resumedJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers resumedPool ++ Service.workers resumedDispatch)
+    submittedAfterRecovery <- Queue.submit resumedQueue 7 (const "\x03") (const (pure ()))
+    check "recovered allocator continues" (submittedAfterRecovery == Queue.Submitted (WSID 3))
+    STM.atomically (Dispatch.requestStop (Service.handle resumedDispatch))
+    resumedShutdown <- Timeout.timeout 5000000 (STM.atomically (Dispatch.awaitStopped (Service.handle resumedDispatch)))
+    check "resumed WAL shutdown" (case resumedShutdown of Just () -> True; Nothing -> False)
+    resumedJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar resumedJoins)
+    check "resumed workers joined" (maybe False (all (either (const False) (const True))) resumedJoined)
+    continued <- FS.readEntireFile barrierFS (walPath 0)
+    check "append preserves recovered WAL" (ByteString.length continued == 114 && ByteString.take 88 continued == header0 <> ordinary <> otherRecord)
+    secondStartup <- Recovery.prepareStartup barrierFS walDirectory
+    _ <- Recovery.finishStartup barrierFS secondStartup (const (pure ())) (const (pure ()))
+    sealFailure <- STM.newTVarIO Nothing
+    sealPool <- FilePool.newWithNext barrierFS walDirectory (Just 1) 0 4 sealFailure
+    sealFile <- STM.atomically (FilePool.resumeTail (Service.handle sealPool) (walPath 0) 0 114)
+    sealQueue <- Queue.new 2 4 (WSID 3)
+    sealCompletion <- Completion.new 4 (WSID 3) sealFailure
+    sealDispatch <- Dispatch.newRecovered sealQueue (Service.handle sealPool) sealCompletion (Dispatch.Config 1 1000000 64) (WSID 3) (Just sealFile) sealFailure
+    sealJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers sealPool ++ Service.workers sealDispatch)
+    _ <- Queue.submit sealQueue 7 (const "\x01") (const (pure ()))
+    STM.atomically (Dispatch.requestStop (Service.handle sealDispatch))
+    sealShutdown <- Timeout.timeout 5000000 (STM.atomically (Dispatch.awaitStopped (Service.handle sealDispatch)))
+    check "recovered full tail shutdown" (case sealShutdown of Just () -> True; Nothing -> False)
+    sealJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar sealJoins)
+    check "recovered full tail workers joined" (maybe False (all (either (const False) (const True))) sealJoined)
+    sealedTail <- FS.readEntireFile barrierFS (walPath 0)
+    successor <- FS.readEntireFile barrierFS (walPath 1)
+    check "recovered full tail seals before successor" (ByteString.drop 114 sealedTail == Codec.encodeEOF (WSID 3) && ByteString.take 36 successor == Codec.encodeHeader (Codec.Header 1 (WSID 3)))

@@ -3,6 +3,7 @@ module ConventDB.WAL.Dispatch
     ( Config (..)
     , Dispatch
     , new
+    , newRecovered
     , requestStop
     , awaitStopped
     ) where
@@ -49,19 +50,24 @@ data Dispatch = Dispatch
     }
 
 new :: Queue -> FilePool -> Completion -> Config -> WSID -> TVar (Maybe SomeException) -> IO (Service Dispatch)
-new q p c cfg predecessor failed
+new q p c cfg predecessor = newRecovered q p c cfg predecessor Nothing
+
+-- | A recovered unsealed file is attached before ordinary admission begins.
+newRecovered :: Queue -> FilePool -> Completion -> Config -> WSID -> Maybe WriteFile -> TVar (Maybe SomeException) -> IO (Service Dispatch)
+newRecovered q p c cfg predecessor recovered failed
     | batchCount cfg <= 0 || batchDelayMicros cfg <= 0 || fileSizeTarget cfg == 0 =
         Exception.throwIO (userError "invalid WAL dispatch configuration")
     | otherwise = do
         stopVar <- STM.newTVarIO False
         dispatcherResult <- STM.newEmptyTMVarIO
         completionResult <- STM.newEmptyTMVarIO
-        files <- STM.newTVarIO []
-        let d = Dispatch q p c cfg stopVar failed dispatcherResult completionResult files
+        files <- STM.newTVarIO (maybe [] (pure . FilePool.fileExecutor) recovered)
+        let initial = fmap (\file -> let Offset offset = FilePool.nextOffset file in (file, offset)) recovered
+            d = Dispatch q p c cfg stopVar failed dispatcherResult completionResult files
         pure $
             Service
                 d
-                [ Worker "wal-dispatch" (supervise d dispatcherResult (dispatchLoop d Nothing predecessor))
+                [ Worker "wal-dispatch" (supervise d dispatcherResult (startDispatch d initial predecessor))
                 , Worker "wal-completion" (supervise d completionResult (Completion.run c))
                 ]
 
@@ -137,6 +143,21 @@ nextBatch d = do
         case next of
             Nothing -> pure []
             Just entry -> (entry :) <$> takeAvailable (n - 1)
+
+-- A recovered file already at its soft target is sealed before any successor
+-- record can be assigned. A header-only file must never receive an empty seal.
+startDispatch :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
+startDispatch d active predecessor = case active of
+    Just (file, offset) | offset > 36 && offset >= fileSizeTarget (config d) -> do
+        let bytes = Codec.encodeEOF predecessor
+        when (toInteger offset + toInteger (ByteString.length bytes) > toInteger (maxBound :: Word64)) $
+            Exception.throwIO (userError "WAL seal range overflow")
+        STM.atomically $ do
+            progress <- FileExecutor.submitWrite (FilePool.fileExecutor file) (Offset offset) bytes
+            Completion.register (completion d) (FilePool.fileExecutor file) progress Nothing
+            FileExecutor.finish (FilePool.fileExecutor file)
+        dispatchLoop d Nothing predecessor
+    _ -> dispatchLoop d active predecessor
 
 dispatchLoop :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
 dispatchLoop d active predecessor = do

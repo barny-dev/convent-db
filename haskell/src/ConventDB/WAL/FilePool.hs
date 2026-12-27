@@ -3,6 +3,8 @@ module ConventDB.WAL.FilePool
     ( FilePool
     , WriteFile (..)
     , new
+    , newWithNext
+    , resumeTail
     , requestFile
     , activateNext
     , stop
@@ -46,11 +48,15 @@ data WriteFile = WriteFile
     }
 
 new :: FS f -> Path -> Word64 -> Int -> Natural -> TVar (Maybe SomeException) -> IO (Service FilePool)
-new fs directory first reserveCount bound failure
+new fs directory first = newWithNext fs directory (Just first)
+
+-- | Nothing denotes exhausted file indices; an existing tail may still resume.
+newWithNext :: FS f -> Path -> Maybe Word64 -> Int -> Natural -> TVar (Maybe SomeException) -> IO (Service FilePool)
+newWithNext fs directory first reserveCount bound failure
     | reserveCount < 0 || bound == 0 = Exception.throwIO (userError "invalid WAL file pool configuration")
     | otherwise = do
         files <- STM.newTVarIO []
-        index <- STM.newTVarIO (Just first)
+        index <- STM.newTVarIO first
         wanted <- STM.newTVarIO False
         queue <- STM.newTQueueIO
         stopped <- STM.newTVarIO False
@@ -163,3 +169,17 @@ maintenance fs directory pool = do
                             STM.writeTVar (nextIndex pool) (if index == maxBound then Nothing else Just (index + 1))
                             STM.writeTVar (requested pool) False
                         loop
+
+{- | Attach a fresh executor to a validated and stabilized unsealed tail.
+The header is already durable and must not be rewritten.
+-}
+resumeTail :: FilePool -> Path -> Word64 -> Word64 -> STM WriteFile
+resumeTail pool path index offset = do
+    checkFailure pool
+    stopped <- STM.readTVar (ending pool)
+    when stopped (STM.throwSTM (userError "WAL file pool stopped"))
+    when (offset < 36) (STM.throwSTM (userError "invalid recovered WAL append offset"))
+    (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
+    progress <- STM.newTVar FileExecutor.Synced
+    STM.writeTQueue (assignments pool) assignment
+    pure (WriteFile index executor progress (Offset offset))
