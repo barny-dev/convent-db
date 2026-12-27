@@ -690,15 +690,23 @@ main = do
     firstWriteEntered <- MVar.newEmptyMVar
     allowFirstWrite <- MVar.newEmptyMVar
     laterWriteFinished <- MVar.newEmptyMVar
+    firstFile <- MVar.newEmptyMVar
+    laterFile <- MVar.newEmptyMVar
     let gatedWrite file offset bytes = do
             number <-
                 if not (ByteString.null bytes) && ByteString.head bytes == 0x21
                     then MVar.modifyMVar gatedCount (\n -> pure (n + 1, n + 1))
                     else pure 0
-            when (number == 1) (MVar.putMVar firstWriteEntered () >> MVar.takeMVar allowFirstWrite)
+            when (number == 1) (MVar.putMVar firstFile file)
+            when (number == 2) (MVar.putMVar laterFile file)
             FS.writeAt gatedFS file offset bytes
-            when (number == 2) (MVar.putMVar laterWriteFinished ())
-        controlledFS = gatedFS {FS.writeAt = gatedWrite}
+        gatedSync file = do
+            first <- MVar.tryReadMVar firstFile
+            later <- MVar.tryReadMVar laterFile
+            when (first == Just file) (MVar.putMVar firstWriteEntered () >> MVar.takeMVar allowFirstWrite)
+            FS.syncFile gatedFS file
+            when (later == Just file) (MVar.putMVar laterWriteFinished ())
+        controlledFS = gatedFS {FS.writeAt = gatedWrite, FS.syncFile = gatedSync}
     gatedFailure <- STM.newTVarIO Nothing
     gatedQueue <- Queue.new 2 4 (WSID 0)
     gatedPoolService <- FilePool.new controlledFS FS.root 0 1 4 gatedFailure
@@ -717,7 +725,7 @@ main = do
     firstEntered <- Timeout.timeout 5000000 (MVar.takeMVar firstWriteEntered)
     laterFinished <- Timeout.timeout 5000000 (MVar.takeMVar laterWriteFinished)
     beforeEarlier <- STM.atomically (Completion.readDurable gatedCompletion)
-    check "batch count dispatches successor while predecessor is blocked" (case (firstEntered, laterFinished) of (Just (), Just ()) -> beforeEarlier == WSID 0; _ -> False)
+    check "successor sync completes while predecessor sync is blocked" (case (firstEntered, laterFinished) of (Just (), Just ()) -> beforeEarlier == WSID 0; _ -> False)
     MVar.putMVar allowFirstWrite ()
     gatedDurable <- Timeout.timeout 5000000 (STM.atomically (Completion.awaitDurable gatedCompletion (WSID 2)))
     check "ordered completion crosses rollover after predecessor" (case gatedDurable of Just () -> True; Nothing -> False)
