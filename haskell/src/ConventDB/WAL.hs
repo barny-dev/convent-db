@@ -125,7 +125,12 @@ start fs directory config apply awaitUnits = do
         Nothing -> pure Nothing
         Just (index, offset) -> do
             let name = either error id (FS.fileName (Codec.filename index))
-            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset frontier)
+            physicalLast <- case reverse (Recovery.startupSurvivors startup) of
+                [] -> Exception.throwIO (userError "missing recovered WAL tail")
+                file : _ -> pure $ case reverse (Recovery.scannedRecords file) of
+                    Recovery.RecoveredRecord wsid _ _ : _ -> wsid
+                    [] -> Codec.previousWSID (Recovery.scannedHeader file)
+            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset physicalLast)
     dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
     let hooks = Metadata.Hooks (Queue.readReclaimed q) (\wsid -> FilePool.setPersisted pool wsid >> Queue.signalReclamation q)
     metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor
