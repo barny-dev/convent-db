@@ -206,7 +206,7 @@ acquireRange wal suid lower upper = Exception.mask $ \restore -> do
                             Nothing -> STM.writeTVar (failure wal) (Just e)
                             Just _ -> pure ()
                         Queue.stop (staging wal) (show (e :: SomeException))
-                STM.writeTVar (stopping wal) True
+                        STM.writeTVar (stopping wal) True
             Exception.throwIO e
   where
     readSource (Queue.MemorySource entry) = pure entry
