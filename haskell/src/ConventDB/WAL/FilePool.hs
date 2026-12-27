@@ -119,7 +119,7 @@ activateNext pool predecessor = do
             STM.modifyTVar' (retained pool) (++ [Tracked index path ref (Just executor) seal])
             let header = Codec.encodeHeader (Codec.Header index predecessor)
             FileProgress.register (Queue.fileProgress ref) 0 (fromIntegral (ByteString.length header)) Nothing FileProgress.Header
-            progress <- FileExecutor.submitWriteWith executor (Offset 0) header (FileProgress.written (Queue.fileProgress ref) 0) (FileProgress.synced (Queue.fileProgress ref) 0)
+            progress <- FileExecutor.submitWriteTracked executor (Offset 0) header (FileProgress.written (Queue.fileProgress ref) 0) (FileProgress.synced (Queue.fileProgress ref) 0) (FileProgress.failed (Queue.fileProgress ref) 0 . show)
             STM.writeTVar (prepared pool) rest
             STM.writeTQueue (assignments pool) assignment
             pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))) ref seal)

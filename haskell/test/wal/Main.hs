@@ -941,3 +941,8 @@ main = do
     STM.atomically (FileProgress.synced headerRegistry 0)
     headerSynced <- STM.atomically (FileProgress.snapshot headerRegistry)
     check "header progress distinguishes write and sync" (FileProgress.headerPhase headerWritten == FileProgress.Written && FileProgress.durablePosition headerWritten == 0 && FileProgress.headerPhase headerSynced == FileProgress.Synced && FileProgress.durablePosition headerSynced == 36)
+    check "completed file ranges are discarded" (null (FileProgress.ranges sealSynced))
+    failedRegistry <- STM.atomically (FileProgress.new 36 (WSID 0) FileProgress.Synced Nothing)
+    STM.atomically (FileProgress.register failedRegistry 36 26 (Just (WSID 1)) FileProgress.Records >> FileProgress.written failedRegistry 36 >> FileProgress.failed failedRegistry 36 "sync failure")
+    failedSnapshot <- STM.atomically (FileProgress.snapshot failedRegistry)
+    check "file progress retains failure diagnostic" (case FileProgress.ranges failedSnapshot of [r] -> FileProgress.rangePhase r == FileProgress.Failed "sync failure" && FileProgress.durablePosition failedSnapshot == 36; _ -> False)

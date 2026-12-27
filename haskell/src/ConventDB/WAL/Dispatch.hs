@@ -157,7 +157,7 @@ startDispatch d active predecessor = case active of
         STM.atomically $ do
             let registry = Queue.fileProgress (FilePool.fileRef file)
             FileProgress.register registry offset (fromIntegral (ByteString.length bytes)) Nothing FileProgress.Seal
-            progress <- FileExecutor.submitWriteWith (FilePool.fileExecutor file) (Offset offset) bytes (FileProgress.written registry offset) (FileProgress.synced registry offset)
+            progress <- FileExecutor.submitWriteTracked (FilePool.fileExecutor file) (Offset offset) bytes (FileProgress.written registry offset) (FileProgress.synced registry offset) (FileProgress.failed registry offset . show)
             Completion.registerWith (completion d) (FilePool.fileExecutor file) progress Nothing $ do
                 STM.writeTVar (Queue.fileCoverage (FilePool.fileRef file)) (offset + fromIntegral (ByteString.length bytes))
                 FilePool.confirmSeal file
@@ -212,9 +212,10 @@ dispatchEntries d active predecessor entries = do
             recordLength = end - offset
             markWritten = FileProgress.written registry offset >> when seal (FileProgress.written registry end)
             markSynced = FileProgress.synced registry offset >> when seal (FileProgress.synced registry end)
+            markFailed e = FileProgress.failed registry offset (show e) >> when seal (FileProgress.failed registry end (show e))
         FileProgress.registerRange registry offset recordLength (Just (Queue.entryWSID (head selected), lastWSID)) FileProgress.Records
         when seal (FileProgress.register registry end (fromIntegral (ByteString.length (Codec.encodeEOF lastWSID))) Nothing FileProgress.Seal)
-        progress <- FileExecutor.submitWriteWith (FilePool.fileExecutor file) (Offset offset) bytes markWritten markSynced
+        progress <- FileExecutor.submitWriteTracked (FilePool.fileExecutor file) (Offset offset) bytes markWritten markSynced markFailed
         Completion.registerWith (completion d) (FilePool.fileExecutor file) progress (Just lastWSID) $ do
             STM.writeTVar (Queue.fileCoverage ref) coveredEnd
             Queue.releaseDurable (queue d) lastWSID

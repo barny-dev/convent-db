@@ -10,6 +10,7 @@ module ConventDB.WAL.FileProgress
     , registerRange
     , written
     , synced
+    , failed
     , snapshot
     ) where
 
@@ -21,7 +22,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 
 data Kind = Header | Records | Seal deriving (Eq, Show)
-data Phase = InFlight | Written | Synced deriving (Eq, Ord, Show)
+data Phase = InFlight | Written | Synced | Failed !String deriving (Eq, Show)
 data Range = Range
     { rangeStart :: !Word64
     , rangeEnd :: !Word64
@@ -91,7 +92,21 @@ advance (Progress state) start expected target = do
                     if target == Written
                         then s {writtenPosition = rangeEnd r, writtenWSID = frontier (writtenWSID s)}
                         else s {durablePosition = rangeEnd r, durableWSID = frontier (durableWSID s)}
-            STM.writeTVar state updated {headerPhase = header, sealPhase = seal, ranges = before ++ newRange : after}
+            let remaining = if target == Synced then before ++ after else before ++ newRange : after
+            STM.writeTVar state updated {headerPhase = header, sealPhase = seal, ranges = remaining}
 
 snapshot :: Progress -> STM Snapshot
 snapshot (Progress state) = STM.readTVar state
+
+-- | Keep the failed range and its diagnostic available for terminal inspection.
+failed :: Progress -> Word64 -> String -> STM ()
+failed (Progress state) start diagnostic = do
+    s <- STM.readTVar state
+    let (before, matching) = break ((== start) . rangeStart) (ranges s)
+    case matching of
+        [] -> STM.throwSTM (userError "unknown failed WAL file range")
+        r : after -> do
+            let phase = Failed diagnostic
+                header = if rangeKind r == Header then phase else headerPhase s
+                seal = if rangeKind r == Seal then Just phase else sealPhase s
+            STM.writeTVar state s {headerPhase = header, sealPhase = seal, ranges = before ++ r {rangePhase = phase} : after}

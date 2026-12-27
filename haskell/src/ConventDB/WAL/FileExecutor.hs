@@ -6,6 +6,7 @@ module ConventDB.WAL.FileExecutor
     , new
     , submitWrite
     , submitWriteWith
+    , submitWriteTracked
     , finish
     , awaitProgress
     , awaitClosed
@@ -25,7 +26,7 @@ import Numeric.Natural (Natural)
 data WriteProgress = Queued | Written | Synced | WriteFailed SomeException
     deriving (Show)
 
-data Job = Job !Offset !ByteString !(TVar WriteProgress) !(STM ()) !(STM ())
+data Job = Job !Offset !ByteString !(TVar WriteProgress) !(STM ()) !(STM ()) !(SomeException -> STM ())
 
 data FileExecutor = FileExecutor
     { jobs :: !(STM.TBQueue Job)
@@ -51,7 +52,10 @@ submitWrite :: FileExecutor -> Offset -> ByteString -> STM (TVar WriteProgress)
 submitWrite executor offset bytes = submitWriteWith executor offset bytes (pure ()) (pure ())
 
 submitWriteWith :: FileExecutor -> Offset -> ByteString -> STM () -> STM () -> STM (TVar WriteProgress)
-submitWriteWith executor offset bytes onWritten onSynced = do
+submitWriteWith executor offset bytes onWritten onSynced = submitWriteTracked executor offset bytes onWritten onSynced (const (pure ()))
+
+submitWriteTracked :: FileExecutor -> Offset -> ByteString -> STM () -> STM () -> (SomeException -> STM ()) -> STM (TVar WriteProgress)
+submitWriteTracked executor offset bytes onWritten onSynced onFailed = do
     ending <- STM.readTVar (finishing executor)
     failed <- STM.readTVar (failure executor)
     case failed of
@@ -61,7 +65,7 @@ submitWriteWith executor offset bytes onWritten onSynced = do
                 then STM.throwSTM (userError "WAL executor already finished")
                 else do
                     progress <- STM.newTVar Queued
-                    STM.writeTBQueue (jobs executor) (Job offset bytes progress onWritten onSynced)
+                    STM.writeTBQueue (jobs executor) (Job offset bytes progress onWritten onSynced onFailed)
                     pure progress
 
 finish :: FileExecutor -> STM ()
@@ -122,6 +126,7 @@ runAssignment fs (Assignment path executor) = Exception.mask $ \restore -> do
     STM.atomically $ do
         case result of
             Left e -> do
+                failPending e
                 current <- STM.readTVar (failure executor)
                 case current of
                     Nothing -> STM.writeTVar (failure executor) (Just e)
@@ -130,11 +135,19 @@ runAssignment fs (Assignment path executor) = Exception.mask $ \restore -> do
         STM.putTMVar (closed executor) result
     either Exception.throwIO pure result
   where
+    failPending e = do
+        queued <- STM.tryReadTBQueue (jobs executor)
+        case queued of
+            Nothing -> pure ()
+            Just (Job _ _ progress _ _ onFailed) -> do
+                STM.writeTVar progress (WriteFailed e)
+                onFailed e
+                failPending e
     loop file = do
         job <- STM.atomically (nextJob executor)
         case job of
             Nothing -> pure ()
-            Just (Job offset bytes progress onWritten onSynced) -> do
+            Just (Job offset bytes progress onWritten onSynced onFailed) -> do
                 result <- tryAny $ do
                     FS.writeAt fs file offset bytes
                     STM.atomically (STM.writeTVar progress Written >> onWritten)
@@ -142,7 +155,7 @@ runAssignment fs (Assignment path executor) = Exception.mask $ \restore -> do
                     STM.atomically (STM.writeTVar progress Synced >> onSynced)
                 case result of
                     Left e -> do
-                        STM.atomically (STM.writeTVar progress (WriteFailed e))
+                        STM.atomically (STM.writeTVar progress (WriteFailed e) >> onFailed e)
                         Exception.throwIO e
                     Right () -> loop file
 
