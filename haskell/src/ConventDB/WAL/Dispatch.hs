@@ -161,6 +161,7 @@ startDispatch d active predecessor = case active of
 
 dispatchLoop :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
 dispatchLoop d active predecessor = do
+    Queue.replenishIfNeeded (queue d)
     batch <- nextBatch d
     case batch of
         Nothing -> do

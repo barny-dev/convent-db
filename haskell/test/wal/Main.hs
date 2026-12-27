@@ -13,6 +13,7 @@ import ConventDB.FS qualified as FS
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Metadata qualified as Metadata
 import ConventDB.Service qualified as Service
+import ConventDB.WAL qualified as WAL
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.Completion qualified as Completion
 import ConventDB.WAL.Dispatch qualified as Dispatch
@@ -102,7 +103,7 @@ main = do
     check "lease pins selected slots" (map Queue.entryWSID selected == [WSID 1] && isNothing pinned)
     STM.atomically (Queue.release lease)
     popped <- STM.atomically (Queue.popThrough reclaimQueue)
-    check "release permits reclamation" (popped == Just (WSID 3))
+    check "release completes reclamation" (isNothing popped)
     (fs, _) <- Simulated.newSimulatedFS
     let fileName = either error id (FS.fileName "executor.wal")
         path = FS.root FS.</> fileName
@@ -315,3 +316,28 @@ main = do
     sealedTail <- FS.readEntireFile barrierFS (walPath 0)
     successor <- FS.readEntireFile barrierFS (walPath 1)
     check "recovered full tail seals before successor" (ByteString.drop 114 sealedTail == Codec.encodeEOF (WSID 3) && ByteString.take 36 successor == Codec.encodeHeader (Codec.Header 1 (WSID 3)))
+    (facadeFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation facadeFS
+    FS.createDirectory facadeFS walDirectory
+    facadeService <- WAL.start facadeFS walDirectory WAL.defaultConfig (const (pure ())) (const (pure ()))
+    let facade = Service.handle facadeService
+    facadeJoins <-
+        mapM
+            ( \worker -> do
+                done <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+                pure done
+            )
+            (Service.workers facadeService)
+    submittedFacade <- WAL.submit facade 7 (const "\x01") (const (pure ()))
+    check "facade admission" (submittedFacade == WAL.Submitted (WSID 1))
+    durableFacade <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable facade (WSID 1)))
+    check "facade durability" (case durableFacade of Just () -> True; Nothing -> False)
+    STM.atomically (WAL.reportReadDurable facade 7 (WSID 1))
+    (facadeStatus, persisted) <- STM.atomically ((,) <$> WAL.status facade (WSID 1) <*> WAL.readPersisted facade)
+    check "facade reclamation and metadata ordering" (facadeStatus == WAL.Reclaimed && persisted <= WSID 1)
+    STM.atomically (WAL.requestStop facade)
+    facadeShutdown <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped facade))
+    check "facade shutdown" (case facadeShutdown of Just () -> True; Nothing -> False)
+    facadeJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar facadeJoins)
+    check "facade workers joined" (maybe False (all (either (const False) (const True))) facadeJoined)

@@ -6,6 +6,7 @@ module ConventDB.WAL.Queue
     , new
     , submit
     , replenish
+    , replenishIfNeeded
     , registerCapacityWakeup
     , readAdmission
     , takeDispatch
@@ -15,6 +16,7 @@ module ConventDB.WAL.Queue
     , readReclaimed
     , publishReclaimed
     , awaitReclamationWork
+    , signalReclamation
     , popThrough
     , Lease
     , acquireRange
@@ -355,6 +357,7 @@ release (Lease q selected released) = do
     unless done $ do
         mapM_ (\slot -> STM.modifyTVar' (slotReaders slot) (subtract 1)) selected
         STM.writeTVar released True
+        _ <- popThrough q
         signal q
         signalReclamation q
 
@@ -410,3 +413,12 @@ commitDispatchThrough q target = do
                     STM.writeTVar (writer q) next
                     when (wsid < target) (go next)
     go start
+
+-- | Allocate reserve capacity outside submission only when below its target.
+replenishIfNeeded :: Queue -> IO ()
+replenishIfNeeded q = do
+    needed <- STM.atomically $ do
+        blocks <- STM.readTVar (reserve q)
+        n <- STM.readTVar (count q)
+        pure (null blocks && n < capacity q)
+    when needed (replenish q)

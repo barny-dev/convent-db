@@ -1,0 +1,186 @@
+{- | WAL startup and service wiring. The caller holds the database lock and
+supervises the returned unstarted workers for their entire lifetime.
+-}
+module ConventDB.WAL
+    ( WAL
+    , Config (..)
+    , defaultConfig
+    , Status (..)
+    , Queue.Entry (..)
+    , Queue.Lease
+    , Queue.SubmitResult (..)
+    , Recovery.RecoveredRecord (..)
+    , start
+    , submit
+    , registerCapacityWakeup
+    , awaitCapacity
+    , status
+    , awaitDurable
+    , reportReadDurable
+    , acquireRange
+    , release
+    , readPersisted
+    , requestStop
+    , awaitStopped
+    ) where
+
+import Control.Concurrent.STM (STM, TVar)
+import Control.Concurrent.STM qualified as STM
+import Control.Exception (SomeException)
+import Control.Exception qualified as Exception
+import Control.Monad (unless)
+import ConventDB.FS (FS, Path)
+import ConventDB.FS qualified as FS
+import ConventDB.Metadata qualified as Metadata
+import ConventDB.Service (Service (Service), Worker (Worker))
+import ConventDB.Service qualified as Service
+import ConventDB.WAL.Codec qualified as Codec
+import ConventDB.WAL.Completion (Completion)
+import ConventDB.WAL.Completion qualified as Completion
+import ConventDB.WAL.Dispatch (Dispatch)
+import ConventDB.WAL.Dispatch qualified as Dispatch
+import ConventDB.WAL.FilePool qualified as FilePool
+import ConventDB.WAL.Queue (Queue)
+import ConventDB.WAL.Queue qualified as Queue
+import ConventDB.WAL.Recovery (RecoveredRecord)
+import ConventDB.WAL.Recovery qualified as Recovery
+import ConventDB.WSID (WSID)
+import Data.ByteString (ByteString)
+import Data.Foldable (for_)
+import Data.Word (Word64)
+import Numeric.Natural (Natural)
+
+data Config = Config
+    { queueBlockSlots :: !Int
+    , queueCapacity :: !Int
+    , maxBatchEntries :: !Int
+    , maxBatchDelayMicros :: !Int
+    , fileSizeTarget :: !Word64
+    , preparedFiles :: !Int
+    , maxInFlight :: !Int
+    , executorJobs :: !Natural
+    , metadataConfig :: !Metadata.Config
+    }
+
+defaultConfig :: Config
+defaultConfig = Config 256 65536 64 1000 (16 * 1024 * 1024) 1 8 8 Metadata.defaultConfig
+
+data WAL = WAL
+    { staging :: !Queue
+    , ordering :: !Completion
+    , dispatch :: !Dispatch
+    , metadata :: !Metadata.Metadata
+    , stopping :: !(TVar Bool)
+    , failure :: !(TVar (Maybe SomeException))
+    }
+
+data Status = Reclaimed | Durable | Admitted | Unknown deriving (Eq, Show)
+
+{- | Startup discovery and cleanup precede replay, the global SU barrier, and
+forced metadata persistence. No worker starts until the caller starts it.
+-}
+start :: FS f -> Path -> Config -> (RecoveredRecord -> IO ()) -> ([Word64] -> IO ()) -> IO (Service WAL)
+start fs directory config apply awaitUnits = do
+    unless
+        ( queueBlockSlots config > 0
+            && queueCapacity config > 0
+            && maxBatchEntries config > 0
+            && maxBatchDelayMicros config > 0
+            && fileSizeTarget config > 0
+            && preparedFiles config >= 0
+            && maxInFlight config > 0
+            && executorJobs config > 0
+            && Metadata.intervalMicros (metadataConfig config) > 0
+            && Metadata.compactionThreshold (metadataConfig config) > 0
+        )
+        (Exception.throwIO (userError "invalid WAL configuration"))
+    startup <- Recovery.prepareStartup fs directory
+    cursor <- Recovery.finishStartup fs startup apply awaitUnits
+    target <- either Exception.throwIO pure (Recovery.appendTarget startup)
+    let frontier = Metadata.cursorCovered cursor
+        (nextIndex, tailInfo) = case target of
+            Recovery.NewFile index _ -> (Just index, Nothing)
+            Recovery.ResumeFile index offset _ -> (if index == maxBound then Nothing else Just (index + 1), Just (index, offset))
+    failed <- STM.newTVarIO Nothing
+    stopped <- STM.newTVarIO False
+    q <- Queue.new (queueBlockSlots config) (queueCapacity config) frontier
+    c <- Completion.new (maxInFlight config) frontier failed
+    poolService <- FilePool.newWithNext fs directory nextIndex (preparedFiles config) (executorJobs config) failed
+    let pool = Service.handle poolService
+    tailFile <- case tailInfo of
+        Nothing -> pure Nothing
+        Just (index, offset) -> do
+            let name = either error id (FS.fileName (Codec.filename index))
+            Just <$> STM.atomically (FilePool.resumeTail pool (directory FS.</> name) index offset)
+    dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
+    let hooks = Metadata.Hooks (Queue.readReclaimed q) (const (Queue.signalReclamation q))
+    metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor
+    let wal = WAL q c (Service.handle dispatchService) (Service.handle metadataService) stopped failed
+        workers = Service.workers dispatchService ++ Service.workers poolService ++ Service.workers metadataService
+    pure (Service wal (map (supervise wal) workers))
+
+supervise :: WAL -> Worker -> Worker
+supervise wal worker = Worker (Service.workerName worker) $ do
+    outcome <- Exception.try (Service.runWorker worker)
+    case outcome of
+        Right () -> pure ()
+        Left e -> do
+            STM.atomically $ do
+                current <- STM.readTVar (failure wal)
+                case current of
+                    Nothing -> STM.writeTVar (failure wal) (Just e)
+                    Just _ -> pure ()
+                Queue.stop (staging wal) (show (e :: SomeException))
+            Exception.throwIO e
+
+checkFailure :: WAL -> STM ()
+checkFailure wal = STM.readTVar (failure wal) >>= (`for_` STM.throwSTM)
+
+submit :: WAL -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO Queue.SubmitResult
+submit wal suid build hook = Queue.submit (staging wal) suid build (\wsid -> checkFailure wal >> hook wsid)
+
+registerCapacityWakeup :: WAL -> STM.TMVar () -> STM Bool
+registerCapacityWakeup wal wake = checkFailure wal >> Queue.registerCapacityWakeup (staging wal) wake
+
+awaitCapacity :: WAL -> STM.TMVar () -> STM ()
+awaitCapacity wal wake = checkFailure wal >> STM.readTMVar wake
+
+status :: WAL -> WSID -> STM Status
+status wal wsid = do
+    checkFailure wal
+    reclaimed <- Queue.readReclaimed (staging wal)
+    durable <- Completion.readDurable (ordering wal)
+    admitted <- Queue.readAdmission (staging wal)
+    pure $ if wsid <= reclaimed then Reclaimed else if wsid <= durable then Durable else if wsid <= admitted then Admitted else Unknown
+
+awaitDurable :: WAL -> WSID -> STM ()
+awaitDurable wal = Completion.awaitDurable (ordering wal)
+
+reportReadDurable :: WAL -> Word64 -> WSID -> STM ()
+reportReadDurable wal suid upper = do
+    durable <- Completion.readDurable (ordering wal)
+    unless (upper <= durable) (STM.throwSTM (userError "SU durability exceeds WAL durability"))
+    Queue.markReadDurable (staging wal) suid upper
+    old <- Queue.readReclaimed (staging wal)
+    eligible <- Queue.coveredThrough (staging wal) old
+    Queue.publishReclaimed (staging wal) eligible
+    _ <- Queue.popThrough (staging wal)
+    pure ()
+
+acquireRange :: WAL -> Word64 -> WSID -> WSID -> STM ([Queue.Entry], Queue.Lease)
+acquireRange wal suid lower upper = checkFailure wal >> Queue.acquireRange (staging wal) suid lower upper
+
+release :: Queue.Lease -> STM ()
+release = Queue.release
+
+readPersisted :: WAL -> STM WSID
+readPersisted wal = checkFailure wal >> Metadata.readPersisted (metadata wal)
+
+requestStop :: WAL -> STM ()
+requestStop wal = do
+    Dispatch.requestStop (dispatch wal)
+    STM.writeTVar (stopping wal) True
+
+-- | The caller then joins all workers before releasing the database lock.
+awaitStopped :: WAL -> STM ()
+awaitStopped wal = checkFailure wal >> Dispatch.awaitStopped (dispatch wal)
