@@ -18,7 +18,6 @@ import ConventDB.Service (Service (Service), Worker (Worker))
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.Completion (Completion)
 import ConventDB.WAL.Completion qualified as Completion
-import ConventDB.WAL.FileExecutor (FileExecutor)
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WAL.FilePool (FilePool, WriteFile)
 import ConventDB.WAL.FilePool qualified as FilePool
@@ -47,7 +46,6 @@ data Dispatch = Dispatch
     , failure :: !(TVar (Maybe SomeException))
     , dispatchDone :: !(STM.TMVar (Either SomeException ()))
     , completionDone :: !(STM.TMVar (Either SomeException ()))
-    , executors :: !(TVar [FileExecutor])
     }
 
 new :: Queue -> FilePool -> Completion -> Config -> WSID -> TVar (Maybe SomeException) -> IO (Service Dispatch)
@@ -63,9 +61,8 @@ newRecovered q p c cfg predecessor recovered failed
         stopVar <- STM.newTVarIO False
         dispatcherResult <- STM.newEmptyTMVarIO
         completionResult <- STM.newEmptyTMVarIO
-        files <- STM.newTVarIO (maybe [] (pure . FilePool.fileExecutor) recovered)
         let initial = fmap (\file -> let Offset offset = FilePool.nextOffset file in (file, offset)) recovered
-            d = Dispatch q p c cfg stopVar failed dispatcherResult completionResult files
+            d = Dispatch q p c cfg stopVar failed dispatcherResult completionResult
         pure $
             Service
                 d
@@ -85,12 +82,10 @@ awaitStopped :: Dispatch -> STM ()
 awaitStopped d = do
     awaitResult (dispatchDone d)
     awaitResult (completionDone d)
-    files <- STM.readTVar (executors d)
-    mapM_ awaitFile files
+    FilePool.awaitExecutorsClosed (pool d)
     FilePool.stop (pool d)
   where
     awaitResult result = STM.readTMVar result >>= either STM.throwSTM pure
-    awaitFile executor = FileExecutor.awaitClosed executor >>= either STM.throwSTM pure
 
 supervise :: Dispatch -> STM.TMVar (Either SomeException ()) -> IO () -> IO ()
 supervise d result action = Exception.mask $ \restore -> do
@@ -191,7 +186,6 @@ dispatchEntries d active predecessor entries = do
             newFile <- STM.atomically $ do
                 file <- FilePool.activateNext (pool d) predecessor
                 Completion.register (completion d) (FilePool.fileExecutor file) (FilePool.headerProgress file) Nothing
-                STM.modifyTVar' (executors d) (FilePool.fileExecutor file :)
                 pure file
             let Offset start = FilePool.nextOffset newFile
             pure (newFile, start)

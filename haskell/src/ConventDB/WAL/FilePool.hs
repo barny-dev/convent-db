@@ -15,6 +15,8 @@ module ConventDB.WAL.FilePool
     , registerRecoveredSealed
     , awaitRetired
     , attachQueue
+    , awaitExecutorsClosed
+    , retainedCounts
     ) where
 
 import Control.Concurrent.STM (STM, TVar)
@@ -40,7 +42,7 @@ import Numeric.Natural (Natural)
 data Prepared = Prepared !Word64 !Path
 
 data Tracked = Tracked !Word64 !Path !FileRef !(Maybe FileExecutor) !(TVar (Maybe (WSID, Bool)))
-data Maintenance = Provision !Word64 | Retire !Tracked !(Maybe Word64) | Replenish !Queue.Queue
+data Maintenance = Provision !Word64 | Retire !Tracked !(Maybe Word64) | Replenish !Queue.Queue | Finalize
 
 data FilePool = FilePool
     { prepared :: !(TVar [Prepared])
@@ -127,6 +129,22 @@ activateNext pool predecessor = do
 stop :: FilePool -> STM ()
 stop pool = STM.writeTVar (ending pool) True
 
+-- | Observe closure errors for every executor still owned by the pool.
+awaitExecutorsClosed :: FilePool -> STM ()
+awaitExecutorsClosed pool = do
+    checkFailure pool
+    files <- STM.readTVar (retained pool)
+    mapM_ awaitFile files
+  where
+    awaitFile (Tracked _ _ _ executor _) =
+        for_ executor (\active -> FileExecutor.awaitClosed active >>= either STM.throwSTM pure)
+
+-- | Physical files and executor references retained by the pool.
+retainedCounts :: FilePool -> STM (Int, Int)
+retainedCounts pool = do
+    files <- STM.readTVar (retained pool)
+    pure (length files, length [() | Tracked _ _ _ (Just _) _ <- files])
+
 checkFailure :: FilePool -> STM ()
 checkFailure pool = do
     failed <- STM.readTVar (sharedFailure pool)
@@ -167,9 +185,10 @@ maintenance fs directory pool = do
         action <- STM.atomically $ do
             checkFailure pool
             stopped <- STM.readTVar (ending pool)
-            if stopped then pure Nothing else Just <$> (retire `STM.orElse` provision `STM.orElse` replenishQueue)
+            if stopped then pure Nothing else Just <$> (finalize `STM.orElse` retire `STM.orElse` provision `STM.orElse` replenishQueue)
         case action of
             Nothing -> pure ()
+            Just Finalize -> loop
             Just (Replenish staging) -> Queue.replenishIfNeeded staging >> loop
             Just (Provision index) -> do
                 let path = filePath index
@@ -221,6 +240,21 @@ maintenance fs directory pool = do
                 needed <- Queue.needsReserve q
                 STM.check needed
                 pure (Replenish q)
+    finalize = do
+        files <- STM.readTVar (retained pool)
+        updated <- finalizeFirst files
+        STM.writeTVar (retained pool) updated
+        pure Finalize
+    finalizeFirst [] = STM.retry
+    finalizeFirst (file@(Tracked index path ref executor seal) : rest) =
+        case executor of
+            Nothing -> (file :) <$> finalizeFirst rest
+            Just active -> do
+                state <- STM.readTVar seal
+                closed <- FileExecutor.isClosed active
+                case state of
+                    Just (_, True) | closed -> pure (Tracked index path ref Nothing seal : rest)
+                    _ -> (file :) <$> finalizeFirst rest
     retire = do
         files <- STM.readTVar (retained pool)
         case files of

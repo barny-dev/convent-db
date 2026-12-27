@@ -390,6 +390,13 @@ main = do
             pure file
     oldest <- createSealed (WSID 0) (WSID 1)
     _ <- createSealed (WSID 1) (WSID 2)
+    forM_ [3 .. 20] $ \n -> do
+        _ <- createSealed (WSID (n - 1)) (WSID n)
+        pure ()
+    releasedExecutors <- Timeout.timeout 5000000 $ STM.atomically $ do
+        counts <- FilePool.retainedCounts retirePool
+        STM.check (counts == (20, 0))
+    check "sealed files release executors before retirement" (case releasedExecutors of Just () -> True; Nothing -> False)
     STM.atomically (FilePool.setReclaimable retirePool (WSID 1))
     equalityBlocked <- STM.atomically ((FilePool.awaitRetired retirePool 0 >> pure False) `STM.orElse` pure True)
     check "strict Q equality blocks retirement" equalityBlocked
