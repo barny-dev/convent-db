@@ -947,6 +947,98 @@ main = do
         check "restarted runtime workers joined" (maybe False (all (either (const False) (const True))) restartedJoined)
         afterRuntimeRestart <- Recovery.prepareStartup runtimeFS walDirectory
         check "rejected suffix does not return on subsequent startup" (Recovery.startupRecords afterRuntimeRestart == [Recovery.RecoveredRecord nextRuntime 1 "\x03"])
+    forM_ [False, True] $ \failSync -> do
+        (writeFailFS, _) <- Simulated.newSimulatedFS
+        Metadata.createReclamation writeFailFS
+        FS.createDirectory writeFailFS walDirectory
+        failureEntered <- MVar.newEmptyMVar
+        failureGate <- MVar.newEmptyMVar
+        failureHandle <- MVar.newEmptyMVar
+        let failAtTarget = MVar.putMVar failureEntered () >> MVar.takeMVar failureGate >> Exception.throwIO (userError "injected runtime persistence failure")
+            targetWrite file offset bytes = case Codec.decodeRecord bytes of
+                Right (Codec.Ordinary (WSID 2) _ _, _) ->
+                    if failSync
+                        then FS.writeAt writeFailFS file offset bytes >> MVar.putMVar failureHandle file
+                        else failAtTarget
+                _ -> FS.writeAt writeFailFS file offset bytes
+            targetSync file = do
+                target <- MVar.tryReadMVar failureHandle
+                if target == Just file then failAtTarget else FS.syncFile writeFailFS file
+            failBackend = writeFailFS {FS.writeAt = targetWrite, FS.syncFile = targetSync}
+            writeFailConfig = WAL.defaultConfig {WAL.preparedFiles = 0, WAL.maxBatchEntries = 1, WAL.queueBlockSlots = 2, WAL.queueCapacity = 2}
+        writeFailService <- WAL.start failBackend walDirectory writeFailConfig (const (pure ())) (const (pure ()))
+        let writeFailWAL = Service.handle writeFailService
+        writeFailJoins <-
+            mapM
+                ( \worker -> do
+                    doneVar <- MVar.newEmptyMVar
+                    _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                    pure doneVar
+                )
+                (Service.workers writeFailService)
+        _ <- WAL.submit writeFailWAL 1 (const "\x01") (const (pure ()))
+        firstFailDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable writeFailWAL (WSID 1)))
+        check "previous entry durable before runtime failure" (case firstFailDurable of Just () -> True; Nothing -> False)
+        failingAdmission <- WAL.submit writeFailWAL 1 (const "\x02") (const (pure ()))
+        check "runtime failing entry was admitted" (failingAdmission == WAL.Submitted (WSID 2))
+        targetEntered <- Timeout.timeout 5000000 (MVar.takeMVar failureEntered)
+        check "targeted persistence operation entered" (case targetEntered of Just () -> True; Nothing -> False)
+        capacityWake <- STM.newEmptyTMVarIO
+        capacityReady <- STM.atomically (WAL.registerCapacityWakeup writeFailWAL capacityWake)
+        check "capacity waiter starts blocked" (not capacityReady)
+        durabilityWaiter <- MVar.newEmptyMVar
+        capacityWaiter <- MVar.newEmptyMVar
+        _ <- forkFinally (STM.atomically (WAL.awaitDurable writeFailWAL (WSID 2))) (MVar.putMVar durabilityWaiter)
+        _ <- forkFinally (STM.atomically (WAL.awaitCapacity writeFailWAL capacityWake)) (MVar.putMVar capacityWaiter)
+        MVar.putMVar failureGate ()
+        durabilityResult <- Timeout.timeout 5000000 (MVar.takeMVar durabilityWaiter)
+        capacityResult <- Timeout.timeout 5000000 (MVar.takeMVar capacityWaiter)
+        check "runtime failure wakes durability and capacity waiters" (case (durabilityResult, capacityResult) of (Just (Left _), Just (Left _)) -> True; _ -> False)
+        writeFailedJoins <- Timeout.timeout 5000000 (mapM MVar.takeMVar writeFailJoins)
+        check "runtime failure workers joined" (case writeFailedJoins of Just outcomes -> any (either (const True) (const False)) outcomes; Nothing -> False)
+        recoveredAfterFailure <- Recovery.prepareStartup writeFailFS walDirectory
+        check "runtime failure preserves acknowledged durability" (Recovery.startupDurability recoveredAfterFailure >= WSID 1)
+    (metaFailFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation metaFailFS
+    FS.createDirectory metaFailFS walDirectory
+    metaHandles <- MVar.newMVar []
+    metaArmed <- STM.newTVarIO False
+    let reclaimPath = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+        trackedOpen filePath mode = do
+            file <- FS.openFile metaFailFS filePath mode
+            when (filePath == reclaimPath) (MVar.modifyMVar_ metaHandles (pure . (file :)))
+            pure file
+        failingMetadataWrite file offset bytes = do
+            tracked <- MVar.readMVar metaHandles
+            armed <- STM.readTVarIO metaArmed
+            if armed && file `elem` tracked && offset == Offset 20
+                then Exception.throwIO (userError "injected metadata persistence failure")
+                else FS.writeAt metaFailFS file offset bytes
+        metaFailBackend = metaFailFS {FS.openFile = trackedOpen, FS.writeAt = failingMetadataWrite}
+    metaFailService <- WAL.start metaFailBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
+    let metaFailWAL = Service.handle metaFailService
+    metaFailJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers metaFailService)
+    _ <- WAL.submit metaFailWAL 1 (const "\x01") (const (pure ()))
+    _ <- WAL.submit metaFailWAL 1 (const "\x02") (const (pure ()))
+    metaFailDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable metaFailWAL (WSID 2)))
+    check "entries durable before metadata failure" (case metaFailDurable of Just () -> True; Nothing -> False)
+    beforeMetadataFailure <- STM.atomically (WAL.readPersisted metaFailWAL)
+    check "metadata failure starts from zero" (beforeMetadataFailure == WSID 0)
+    STM.atomically (STM.writeTVar metaArmed True >> WAL.reportReadDurable metaFailWAL 1 (WSID 2))
+    failedMetadata <- Timeout.timeout 5000000 (Exception.try (STM.atomically (WAL.readPersisted metaFailWAL >>= STM.check . (>= WSID 2))) :: IO (Either SomeException ()))
+    check "metadata persistence failure propagated" (case failedMetadata of Just (Left _) -> True; _ -> False)
+    metaFailJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar metaFailJoins)
+    check "metadata failure workers joined" (case metaFailJoined of Just outcomes -> any (either (const True) (const False)) outcomes; Nothing -> False)
+    metadataAfterFailure <- Metadata.inspectReclamation metaFailFS
+    filesAfterMetadataFailure <- FS.listDirectory metaFailFS walDirectory
+    check "failed metadata cannot advance P or retire file" (Metadata.scanCovered metadataAfterFailure == WSID 0 && either error id (FS.fileName (Codec.filename 0)) `elem` filesAfterMetadataFailure)
     let cleanupFaults =
             [ ("removeFile", 3, Simulated.CrashBefore Simulated.PowerLoss)
             , ("removeFile", 3, Simulated.CrashAfter Simulated.PowerLoss)
