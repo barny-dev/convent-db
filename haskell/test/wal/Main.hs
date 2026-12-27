@@ -2,7 +2,7 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkFinally)
+import Control.Concurrent (forkFinally, killThread, yield)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
@@ -30,6 +30,7 @@ import Data.ByteString.Lazy qualified as ByteString.Lazy
 import Data.List (sort)
 import Data.Maybe (isNothing)
 import Data.Word (Word8)
+import GHC.Conc (BlockReason (BlockedOnSTM), ThreadStatus (ThreadBlocked), threadStatus)
 import Numeric (readHex)
 import System.Directory qualified as Directory
 import System.FilePath qualified as FilePath
@@ -623,3 +624,20 @@ main = do
             Just (Right (Queue.Submitted a), Right (Queue.Submitted b)) -> sort [a, b]
             _ -> []
     check "concurrent admissions atomically publish matching hooks" (submittedWSIDs == [WSID 1, WSID 2] && sort observedHooks == submittedWSIDs)
+    cancelQueue <- Queue.new 2 4 (WSID 0)
+    cancelStarted <- MVar.newEmptyMVar
+    cancelDone <- MVar.newEmptyMVar
+    cancelThread <- forkFinally (MVar.putMVar cancelStarted () >> Queue.submit cancelQueue 3 (const "\x01") (const STM.retry)) (MVar.putMVar cancelDone)
+    MVar.takeMVar cancelStarted
+    let waitForSTM = do
+            state <- threadStatus cancelThread
+            case state of
+                ThreadBlocked BlockedOnSTM -> pure ()
+                _ -> yield >> waitForSTM
+    parked <- Timeout.timeout 5000000 waitForSTM
+    check "submission parked inside STM" (case parked of Just () -> True; Nothing -> False)
+    killThread cancelThread
+    cancelled <- Timeout.timeout 5000000 (MVar.takeMVar cancelDone)
+    afterCancel <- STM.atomically (Queue.readAdmission cancelQueue)
+    following <- Queue.submit cancelQueue 3 (const "\x01") (const (pure ()))
+    check "cancellation before publication allocates no WSID" (case cancelled of Just (Left _) -> afterCancel == WSID 0 && following == Queue.Submitted (WSID 1); _ -> False)
