@@ -5,11 +5,11 @@ build-type: Simple
 
 library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
-                   ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata
+                   ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata, ConventDB.WAL
   other-modules: ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
-                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
+                 ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.FileProgress, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WAL.Recovery
   hs-source-dirs: src
-  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm
+  build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm, array
   default-language: Haskell2010
   default-extensions: ImportQualifiedPost
   ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module
@@ -37,3 +37,16 @@ test-suite metadata-tests
   default-extensions: ImportQualifiedPost
   ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module -threaded
   c-sources: cbits/fs.c
+
+test-suite wal-codec-tests
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test/wal, src
+  other-modules: ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.FileProgress, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WAL.Recovery, ConventDB.WSID, ConventDB.CRC32C,
+                 ConventDB.FS, ConventDB.FS.Simulated, ConventDB.FS.Linux, ConventDB.FS.Linux.Native, ConventDB.Service, ConventDB.WAL,
+                 ConventDB.Metadata, ConventDB.Metadata.Codec, ConventDB.Metadata.Store, ConventDB.Metadata.Runtime
+  build-depends: base, bytestring, binary, stm, array, containers, directory, filepath, unix
+  c-sources: cbits/fs.c
+  default-language: Haskell2010
+  default-extensions: ImportQualifiedPost
+  ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module -threaded
