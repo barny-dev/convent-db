@@ -693,3 +693,55 @@ main = do
     check "gated dispatcher stops" (case gatedStopped of Just () -> True; Nothing -> False)
     gatedJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar gatedJoins)
     check "gated dispatcher workers joined" (maybe False (all (either (const False) (const True))) gatedJoined)
+    (raceFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation raceFS
+    FS.createDirectory raceFS walDirectory
+    raceReadEntered <- MVar.newEmptyMVar
+    raceReadProceed <- MVar.newEmptyMVar
+    raceRetired <- MVar.newEmptyMVar
+    let raceRead file offset len = do
+            when (offset == Offset 36 && len == 26) (MVar.putMVar raceReadEntered () >> MVar.takeMVar raceReadProceed)
+            FS.readAt raceFS file offset len
+        raceRemove filePath = do
+            FS.removeFile raceFS filePath
+            when (filePath == walPath 0) (MVar.putMVar raceRetired ())
+        raceBackend = raceFS {FS.readAt = raceRead, FS.removeFile = raceRemove}
+        raceConfig = WAL.defaultConfig {WAL.fileSizeTarget = 62, WAL.maxBatchEntries = 1, WAL.preparedFiles = 0, WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 1}}
+    raceService <- WAL.start raceBackend walDirectory raceConfig (const (pure ())) (const (pure ()))
+    let raceWAL = Service.handle raceService
+    raceJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers raceService)
+    _ <- WAL.submit raceWAL 1 (const "\x01") (const (pure ()))
+    _ <- WAL.submit raceWAL 1 (const "\x02") (const (pure ()))
+    raceDurable <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable raceWAL (WSID 2)))
+    check "retrieval race setup durable" (case raceDurable of Just () -> True; Nothing -> False)
+    raceResult <- MVar.newEmptyMVar
+    _ <- forkFinally (WAL.acquireRange raceWAL 1 (WSID 0) (WSID 1)) (MVar.putMVar raceResult)
+    raceEntered <- Timeout.timeout 5000000 (MVar.takeMVar raceReadEntered)
+    check "retrieval pins before disk read" (case raceEntered of Just () -> True; Nothing -> False)
+    STM.atomically (WAL.reportReadDurable raceWAL 1 (WSID 2))
+    racePersisted <- Timeout.timeout 5000000 (STM.atomically (WAL.readPersisted raceWAL >>= STM.check . (>= WSID 2)))
+    raceStatus <- STM.atomically (WAL.status raceWAL (WSID 1))
+    beforeRead <- MVar.tryReadMVar raceRetired
+    check "R and P advance while pinned reader blocks retirement" (case racePersisted of Just () -> raceStatus == WAL.Reclaimed && isNothing beforeRead; Nothing -> False)
+    MVar.putMVar raceReadProceed ()
+    raceFetched <- Timeout.timeout 5000000 (MVar.takeMVar raceResult)
+    (raceEntries, raceLease) <- case raceFetched of
+        Just (Right value) -> pure value
+        _ -> error "pinned retrieval failed"
+    beforeRelease <- MVar.tryReadMVar raceRetired
+    check "retrieval lease keeps file pinned" (map WAL.entryWSID raceEntries == [WSID 1] && isNothing beforeRelease)
+    STM.atomically (WAL.release raceLease)
+    afterRelease <- Timeout.timeout 5000000 (MVar.takeMVar raceRetired)
+    check "file retires after retrieval release" (case afterRelease of Just () -> True; Nothing -> False)
+    STM.atomically (WAL.requestStop raceWAL)
+    raceStopped <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped raceWAL))
+    check "retrieval race WAL stopped" (case raceStopped of Just () -> True; Nothing -> False)
+    raceJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar raceJoins)
+    check "retrieval race workers joined" (maybe False (all (either (const False) (const True))) raceJoined)
