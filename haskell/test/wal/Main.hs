@@ -478,13 +478,18 @@ main = do
     lateUnsupported <- FS.openFile versionFS (versionPath 5) CreateNew
     FS.writeAt versionFS lateUnsupported (Offset 0) unsupportedHeader
     FS.closeFile versionFS lateUnsupported
-    versionResult <- Exception.try (Recovery.discover versionFS FS.root) :: IO (Either Recovery.RecoveryError Recovery.Discovery)
-    check "unsupported version beyond invalid prefix is fatal" (versionResult == Left (Recovery.UnsupportedWALVersion 5 2))
+    let versionTemporaryPath = FS.root FS.</> either error id (FS.fileName ".wal-recycle.tmp")
+    versionTemporary <- FS.openFile versionFS versionTemporaryPath CreateNew
+    FS.writeAt versionFS versionTemporary (Offset 0) "temporary"
+    FS.closeFile versionFS versionTemporary
+    versionResult <- Exception.try (Recovery.prepareStartup versionFS FS.root) :: IO (Either Recovery.RecoveryError Recovery.Startup)
+    check "unsupported version beyond invalid prefix is fatal" (case versionResult of Left (Recovery.UnsupportedWALVersion 5 2) -> True; _ -> False)
     stillPresent <- FS.listDirectory versionFS FS.root
-    check "version preflight is read-only" (length stillPresent == 2)
+    check "version preflight is read-only" (length stillPresent == 3)
     earlyBytes <- FS.readEntireFile versionFS (versionPath 0)
     lateBytes <- FS.readEntireFile versionFS (versionPath 5)
-    check "version preflight preserves file contents" (earlyBytes == "invalid" && lateBytes == unsupportedHeader)
+    temporaryBytes <- FS.readEntireFile versionFS versionTemporaryPath
+    check "version preflight preserves file contents" (earlyBytes == "invalid" && lateBytes == unsupportedHeader && temporaryBytes == "temporary")
     (stabilizeFS, stabilizeControl) <- Simulated.newSimulatedFS
     Metadata.createReclamation stabilizeFS
     FS.createDirectory stabilizeFS walDirectory
@@ -689,6 +694,8 @@ main = do
     gatedCount <- MVar.newMVar (0 :: Int)
     firstWriteEntered <- MVar.newEmptyMVar
     allowFirstWrite <- MVar.newEmptyMVar
+    firstSyncEntered <- MVar.newEmptyMVar
+    allowFirstSync <- MVar.newEmptyMVar
     laterWriteFinished <- MVar.newEmptyMVar
     firstFile <- MVar.newEmptyMVar
     laterFile <- MVar.newEmptyMVar
@@ -697,13 +704,13 @@ main = do
                 if not (ByteString.null bytes) && ByteString.head bytes == 0x21
                     then MVar.modifyMVar gatedCount (\n -> pure (n + 1, n + 1))
                     else pure 0
-            when (number == 1) (MVar.putMVar firstFile file)
+            when (number == 1) (MVar.putMVar firstFile file >> MVar.putMVar firstWriteEntered () >> MVar.takeMVar allowFirstWrite)
             when (number == 2) (MVar.putMVar laterFile file)
             FS.writeAt gatedFS file offset bytes
         gatedSync file = do
             first <- MVar.tryReadMVar firstFile
             later <- MVar.tryReadMVar laterFile
-            when (first == Just file) (MVar.putMVar firstWriteEntered () >> MVar.takeMVar allowFirstWrite)
+            when (first == Just file) (MVar.putMVar firstSyncEntered () >> MVar.takeMVar allowFirstSync)
             FS.syncFile gatedFS file
             when (later == Just file) (MVar.putMVar laterWriteFinished ())
         controlledFS = gatedFS {FS.writeAt = gatedWrite, FS.syncFile = gatedSync}
@@ -725,8 +732,12 @@ main = do
     firstEntered <- Timeout.timeout 5000000 (MVar.takeMVar firstWriteEntered)
     laterFinished <- Timeout.timeout 5000000 (MVar.takeMVar laterWriteFinished)
     beforeEarlier <- STM.atomically (Completion.readDurable gatedCompletion)
-    check "successor sync completes while predecessor sync is blocked" (case (firstEntered, laterFinished) of (Just (), Just ()) -> beforeEarlier == WSID 0; _ -> False)
+    check "successor sync completes while predecessor write is blocked" (case (firstEntered, laterFinished) of (Just (), Just ()) -> beforeEarlier == WSID 0; _ -> False)
     MVar.putMVar allowFirstWrite ()
+    syncEntered <- Timeout.timeout 5000000 (MVar.takeMVar firstSyncEntered)
+    beforeFirstSync <- STM.atomically (Completion.readDurable gatedCompletion)
+    check "successor sync cannot publish across predecessor sync" (case syncEntered of Just () -> beforeFirstSync == WSID 0; Nothing -> False)
+    MVar.putMVar allowFirstSync ()
     gatedDurable <- Timeout.timeout 5000000 (STM.atomically (Completion.awaitDurable gatedCompletion (WSID 2)))
     check "ordered completion crosses rollover after predecessor" (case gatedDurable of Just () -> True; Nothing -> False)
     STM.atomically (Dispatch.requestStop (Service.handle gatedDispatch))
