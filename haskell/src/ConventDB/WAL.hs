@@ -29,7 +29,7 @@ import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
 import Control.Monad (unless)
-import ConventDB.FS (FS, Path)
+import ConventDB.FS (FS, Offset (Offset), Path)
 import ConventDB.FS qualified as FS
 import ConventDB.Metadata qualified as Metadata
 import ConventDB.Service (Service (Service), Worker (Worker))
@@ -72,6 +72,7 @@ data WAL = WAL
     , metadata :: !Metadata.Metadata
     , stopping :: !(TVar Bool)
     , failure :: !(TVar (Maybe SomeException))
+    , readFrame :: !(Path -> Word64 -> Int -> IO ByteString)
     }
 
 data Status = Reclaimed | Durable | Admitted | Unknown deriving (Eq, Show)
@@ -115,7 +116,8 @@ start fs directory config apply awaitUnits = do
     dispatchService <- Dispatch.newRecovered q pool c (Dispatch.Config (maxBatchEntries config) (maxBatchDelayMicros config) (fileSizeTarget config)) frontier tailFile failed
     let hooks = Metadata.Hooks (Queue.readReclaimed q) (const (Queue.signalReclamation q))
     metadataService <- Metadata.newMetadata fs (metadataConfig config) hooks (STM.readTVar stopped) cursor
-    let wal = WAL q c (Service.handle dispatchService) (Service.handle metadataService) stopped failed
+    let readBytes path offset len = FS.withFile fs path FS.ReadOnly $ \file -> FS.readExactlyAt fs file (Offset offset) len
+        wal = WAL q c (Service.handle dispatchService) (Service.handle metadataService) stopped failed readBytes
         workers = Service.workers dispatchService ++ Service.workers poolService ++ Service.workers metadataService
     pure (Service wal (map (supervise wal) workers))
 
@@ -167,8 +169,38 @@ reportReadDurable wal suid upper = do
     _ <- Queue.popThrough (staging wal)
     pure ()
 
-acquireRange :: WAL -> Word64 -> WSID -> WSID -> STM ([Queue.Entry], Queue.Lease)
-acquireRange wal suid lower upper = checkFailure wal >> Queue.acquireRange (staging wal) suid lower upper
+{- | Atomically pin the selected slots and files, then resolve durable payloads.
+The returned lease must be released after the caller finishes with the data.
+-}
+acquireRange :: WAL -> Word64 -> WSID -> WSID -> IO ([Queue.Entry], Queue.Lease)
+acquireRange wal suid lower upper = Exception.mask $ \restore -> do
+    (sources, lease) <- STM.atomically $ do
+        checkFailure wal
+        Queue.acquireSources (staging wal) suid lower upper
+    outcome <- Exception.try (restore (mapM readSource sources))
+    case outcome of
+        Right entries -> pure (entries, lease)
+        Left e -> do
+            STM.atomically $ do
+                Queue.release lease
+                case Exception.fromException e :: Maybe Exception.AsyncException of
+                    Just _ -> pure ()
+                    Nothing -> do
+                        current <- STM.readTVar (failure wal)
+                        case current of
+                            Nothing -> STM.writeTVar (failure wal) (Just e)
+                            Just _ -> pure ()
+                        Queue.stop (staging wal) (show (e :: SomeException))
+            Exception.throwIO e
+  where
+    readSource (Queue.MemorySource entry) = pure entry
+    readSource (Queue.DiskSource entry ref offset len) = do
+        bytes <- readFrame wal (Queue.filePath ref) offset len
+        case Codec.decodeRecord bytes of
+            Right (Codec.Ordinary wsid target _, count)
+                | wsid == Queue.entryWSID entry && target == Queue.entrySUID entry && count == len ->
+                    pure (entry {Queue.entryFrame = bytes})
+            _ -> Exception.throwIO (userError "invalid durable WAL record during retrieval")
 
 release :: Queue.Lease -> STM ()
 release = Queue.release

@@ -3,6 +3,7 @@ module ConventDB.WAL.Completion
     ( Completion
     , new
     , register
+    , registerWith
     , finish
     , run
     , advanceOne
@@ -20,7 +21,7 @@ import ConventDB.WAL.FileExecutor qualified as FileExecutor
 import ConventDB.WSID (WSID)
 import Data.Foldable (for_)
 
-data CompletionItem = CompletionItem !FileExecutor !(TVar WriteProgress) !(Maybe WSID)
+data CompletionItem = CompletionItem !FileExecutor !(TVar WriteProgress) !(Maybe WSID) !(STM ())
 
 data Completion = Completion
     { completedQueue :: !(STM.TQueue CompletionItem)
@@ -45,7 +46,10 @@ new bound initial sharedFailure
 batches use the WSID actually covered by that write and sync.
 -}
 register :: Completion -> FileExecutor -> TVar WriteProgress -> Maybe WSID -> STM ()
-register completion executor progress covered = do
+register completion executor progress covered = registerWith completion executor progress covered (pure ())
+
+registerWith :: Completion -> FileExecutor -> TVar WriteProgress -> Maybe WSID -> STM () -> STM ()
+registerWith completion executor progress covered onSynced = do
     checkFailure completion
     stopped <- STM.readTVar (ending completion)
     if stopped
@@ -57,7 +61,7 @@ register completion executor progress covered = do
                 Just _ -> do
                     STM.check (count < inFlightLimit completion)
                     STM.writeTVar (inFlight completion) (count + 1)
-            STM.writeTQueue (completedQueue completion) (CompletionItem executor progress covered)
+            STM.writeTQueue (completedQueue completion) (CompletionItem executor progress covered onSynced)
 
 finish :: Completion -> STM ()
 finish completion = STM.writeTVar (ending completion) True
@@ -89,8 +93,9 @@ advanceOne completion = do
                 pure Nothing
     case item of
         Nothing -> pure False
-        Just (CompletionItem executor progress covered) -> do
+        Just (CompletionItem executor progress covered onSynced) -> do
             _ <- FileExecutor.awaitProgress executor progress
+            onSynced
             case covered of
                 Nothing -> pure ()
                 Just target -> do

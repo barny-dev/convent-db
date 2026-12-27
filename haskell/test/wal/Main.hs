@@ -333,9 +333,13 @@ main = do
     check "facade admission" (submittedFacade == WAL.Submitted (WSID 1))
     durableFacade <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable facade (WSID 1)))
     check "facade durability" (case durableFacade of Just () -> True; Nothing -> False)
+    let Right ordinaryFrame = Codec.encodeRecord (WSID 1) 7 "\x01"
+    (retrievedFacade, facadeLease) <- WAL.acquireRange facade 7 (WSID 0) (WSID 1)
+    check "durable payload recovered from disk" (map WAL.entryWSID retrievedFacade == [WSID 1] && map WAL.entryFrame retrievedFacade == [ordinaryFrame])
     STM.atomically (WAL.reportReadDurable facade 7 (WSID 1))
     (facadeStatus, persisted) <- STM.atomically ((,) <$> WAL.status facade (WSID 1) <*> WAL.readPersisted facade)
     check "facade reclamation and metadata ordering" (facadeStatus == WAL.Reclaimed && persisted <= WSID 1)
+    STM.atomically (WAL.release facadeLease)
     STM.atomically (WAL.requestStop facade)
     facadeShutdown <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitStopped facade))
     check "facade shutdown" (case facadeShutdown of Just () -> True; Nothing -> False)

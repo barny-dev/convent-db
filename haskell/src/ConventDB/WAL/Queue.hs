@@ -11,6 +11,12 @@ module ConventDB.WAL.Queue
     , readAdmission
     , takeDispatch
     , commitDispatchThrough
+    , FileRef (..)
+    , newFileRef
+    , assignLocations
+    , releaseDurable
+    , EntrySource (..)
+    , acquireSources
     , markReadDurable
     , coveredThrough
     , readReclaimed
@@ -29,6 +35,7 @@ import Control.Concurrent.STM (STM, TVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as Exception
 import Control.Monad (unless, when)
+import ConventDB.FS (Path)
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WSID (WSID (WSID))
 import Data.Array (Array, (!))
@@ -50,11 +57,26 @@ data Entry = Entry
 
 data Slot = Slot
     { slotEntry :: !Entry
+    , slotPayload :: !(TVar (Maybe ByteString))
+    , slotLocation :: !(TVar (Maybe (FileRef, Word64, Int)))
     , slotCovered :: !(TVar Bool)
     , slotClaimed :: !(TVar Bool)
     , slotDispatched :: !(TVar Bool)
     , slotReaders :: !(TVar Int)
     }
+
+-- File references and reader pins are shared with file lifecycle maintenance.
+data FileRef = FileRef
+    { filePath :: !Path
+    , fileCoverage :: !(TVar Word64)
+    , fileReaders :: !(TVar Int)
+    , fileRetiring :: !(TVar Bool)
+    }
+
+newFileRef :: Path -> Word64 -> STM FileRef
+newFileRef path coverage = FileRef path <$> STM.newTVar coverage <*> STM.newTVar 0 <*> STM.newTVar False
+
+data EntrySource = MemorySource !Entry | DiskSource !Entry !FileRef !Word64 !Int
 
 data Block = Block
     { slots :: !(Array Int (TVar (Maybe Slot)))
@@ -163,11 +185,13 @@ submit q suid build hook = Exception.mask_ loop
                                                     STM.writeTVar (nextBlock block) (Just b)
                                                     pure (b, 0)
                                             else pure (block, offset)
+                                    payload <- STM.newTVar (Just frame)
+                                    location <- STM.newTVar Nothing
                                     covered <- STM.newTVar False
                                     claimed <- STM.newTVar False
                                     dispatched <- STM.newTVar False
                                     readers <- STM.newTVar 0
-                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid frame timestamp) covered claimed dispatched readers))
+                                    STM.writeTVar (slots target ! index) (Just (Slot (Entry candidate suid ByteString.empty timestamp) payload location covered claimed dispatched readers))
                                     STM.writeTVar (submission q) (Position target (index + 1))
                                     STM.writeTVar (count q) (n + 1)
                                     STM.modifyTVar' (pending q) (+ 1)
@@ -224,10 +248,14 @@ takeDispatch q = do
             case value of
                 Nothing -> STM.retry
                 Just slot -> do
-                    STM.writeTVar (slotClaimed slot) True
-                    STM.writeTVar (claim q) (Position block (index + 1))
-                    STM.writeTVar (pending q) (remaining - 1)
-                    pure (Just (slotEntry slot))
+                    bytes <- STM.readTVar (slotPayload slot)
+                    case bytes of
+                        Nothing -> STM.throwSTM (userError "undispatched WAL payload missing")
+                        Just frame -> do
+                            STM.writeTVar (slotClaimed slot) True
+                            STM.writeTVar (claim q) (Position block (index + 1))
+                            STM.writeTVar (pending q) (remaining - 1)
+                            pure (Just ((slotEntry slot) {entryFrame = frame}))
 
 -- | Close admission and wake parked handlers so they can observe the failure.
 stop :: Queue -> String -> STM ()
@@ -325,17 +353,17 @@ popThrough q = do
                                 signal q
                                 go upper (Just wsid)
 
--- | A lease pins all selected slots until released.
-data Lease = Lease !Queue ![Slot] !(TVar Bool)
+-- | A lease pins selected slots and the files used for disk fallback.
+data Lease = Lease !Queue ![Slot] ![FileRef] !(TVar Bool)
 
-acquireRange :: Queue -> Word64 -> WSID -> WSID -> STM ([Entry], Lease)
-acquireRange q suid lower upper = do
+acquireSources :: Queue -> Word64 -> WSID -> WSID -> STM ([EntrySource], Lease)
+acquireSources q suid lower upper = do
     size <- STM.readTVar (count q)
     frontier <- STM.readTVar (reclaimed q)
     start <- STM.readTVar (popPosition q)
     let effectiveLower = max lower frontier
-        go 0 _ selected = pure (reverse selected)
-        go n pos selected = do
+        go 0 _ selected refs sources = pure (reverse selected, reverse refs, reverse sources)
+        go n pos selected refs sources = do
             (block, index) <- resolve q pos
             value <- STM.readTVar (slots block ! index)
             case value of
@@ -345,17 +373,41 @@ acquireRange q suid lower upper = do
                     if entrySUID entry == suid && entryWSID entry > effectiveLower && entryWSID entry <= upper
                         then do
                             STM.modifyTVar' (slotReaders slot) (+ 1)
-                            go (n - 1) (Position block (index + 1)) (slot : selected)
-                        else go (n - 1) (Position block (index + 1)) selected
-    selected <- go size start []
+                            payload <- STM.readTVar (slotPayload slot)
+                            case payload of
+                                Just bytes -> go (n - 1) (Position block (index + 1)) (slot : selected) refs (MemorySource (entry {entryFrame = bytes}) : sources)
+                                Nothing -> do
+                                    location <- STM.readTVar (slotLocation slot)
+                                    case location of
+                                        Nothing -> STM.throwSTM (userError "durable WAL payload has no file location")
+                                        Just (ref, offset, len) -> do
+                                            retiring <- STM.readTVar (fileRetiring ref)
+                                            coverage <- STM.readTVar (fileCoverage ref)
+                                            when retiring (STM.throwSTM (userError "WAL file is retiring"))
+                                            when (toInteger offset + toInteger len > toInteger coverage) (STM.throwSTM (userError "WAL read exceeds completed coverage"))
+                                            STM.modifyTVar' (fileReaders ref) (+ 1)
+                                            go (n - 1) (Position block (index + 1)) (slot : selected) (ref : refs) (DiskSource entry ref offset len : sources)
+                        else go (n - 1) (Position block (index + 1)) selected refs sources
+    (selected, refs, sources) <- go size start [] [] []
     released <- STM.newTVar False
-    pure (map slotEntry selected, Lease q selected released)
+    pure (sources, Lease q selected refs released)
+
+-- The in-memory-only helper is useful before durable payload release.
+acquireRange :: Queue -> Word64 -> WSID -> WSID -> STM ([Entry], Lease)
+acquireRange q suid lower upper = do
+    (sources, lease) <- acquireSources q suid lower upper
+    entries <- mapM fromMemory sources
+    pure (entries, lease)
+  where
+    fromMemory (MemorySource entry) = pure entry
+    fromMemory (DiskSource _ _ _ _) = STM.throwSTM (userError "WAL payload requires disk retrieval")
 
 release :: Lease -> STM ()
-release (Lease q selected released) = do
+release (Lease q selected refs released) = do
     done <- STM.readTVar released
     unless done $ do
         mapM_ (\slot -> STM.modifyTVar' (slotReaders slot) (subtract 1)) selected
+        mapM_ (\ref -> STM.modifyTVar' (fileReaders ref) (subtract 1)) refs
         STM.writeTVar released True
         _ <- popThrough q
         signal q
@@ -422,3 +474,45 @@ replenishIfNeeded q = do
         n <- STM.readTVar (count q)
         pure (null blocks && n < capacity q)
     when needed (replenish q)
+
+-- | Record exact physical locations in the same transaction as dispatch.
+assignLocations :: Queue -> [(WSID, FileRef, Word64, Int)] -> STM ()
+assignLocations q locations = do
+    size <- STM.readTVar (count q)
+    start <- STM.readTVar (popPosition q)
+    let go _ _ [] = pure ()
+        go 0 _ _ = STM.throwSTM (userError "WAL dispatch locations not found")
+        go n pos wanted@((target, ref, offset, len) : rest) = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.throwSTM (userError "missing WAL slot")
+                Just slot -> do
+                    let wsid = entryWSID (slotEntry slot)
+                    if wsid == target
+                        then STM.writeTVar (slotLocation slot) (Just (ref, offset, len)) >> go (n - 1) (Position block (index + 1)) rest
+                        else go (n - 1) (Position block (index + 1)) wanted
+    go size start locations
+
+-- | Release durable in-memory payloads after their file coverage is published.
+releaseDurable :: Queue -> WSID -> STM ()
+releaseDurable q upper = do
+    size <- STM.readTVar (count q)
+    start <- STM.readTVar (popPosition q)
+    let go 0 _ = pure ()
+        go n pos = do
+            (block, index) <- resolve q pos
+            value <- STM.readTVar (slots block ! index)
+            case value of
+                Nothing -> STM.throwSTM (userError "missing WAL slot")
+                Just slot -> do
+                    when (entryWSID (slotEntry slot) <= upper) $ do
+                        location <- STM.readTVar (slotLocation slot)
+                        case location of
+                            Nothing -> STM.throwSTM (userError "missing durable WAL location")
+                            Just (ref, offset, len) -> do
+                                coverage <- STM.readTVar (fileCoverage ref)
+                                when (toInteger offset + toInteger len > toInteger coverage) (STM.throwSTM (userError "durable WAL coverage missing"))
+                                STM.writeTVar (slotPayload slot) Nothing
+                    go (n - 1) (Position block (index + 1))
+    go size start

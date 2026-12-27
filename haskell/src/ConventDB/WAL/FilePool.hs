@@ -21,6 +21,8 @@ import ConventDB.Service (Service (Service), Worker (Worker))
 import ConventDB.WAL.Codec qualified as Codec
 import ConventDB.WAL.FileExecutor (FileExecutor, WriteProgress)
 import ConventDB.WAL.FileExecutor qualified as FileExecutor
+import ConventDB.WAL.Queue (FileRef)
+import ConventDB.WAL.Queue qualified as Queue
 import ConventDB.WSID (WSID)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
@@ -45,6 +47,7 @@ data WriteFile = WriteFile
     , fileExecutor :: !FileExecutor
     , headerProgress :: !(TVar WriteProgress)
     , nextOffset :: !Offset
+    , fileRef :: !FileRef
     }
 
 new :: FS f -> Path -> Word64 -> Int -> Natural -> TVar (Maybe SomeException) -> IO (Service FilePool)
@@ -91,11 +94,12 @@ activateNext pool predecessor = do
         [] -> STM.retry
         Prepared index path : rest -> do
             (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
+            ref <- Queue.newFileRef path 0
             let header = Codec.encodeHeader (Codec.Header index predecessor)
             progress <- FileExecutor.submitWrite executor (Offset 0) header
             STM.writeTVar (prepared pool) rest
             STM.writeTQueue (assignments pool) assignment
-            pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))))
+            pure (WriteFile index executor progress (Offset (fromIntegral (ByteString.length header))) ref)
 
 stop :: FilePool -> STM ()
 stop pool = STM.writeTVar (ending pool) True
@@ -181,5 +185,6 @@ resumeTail pool path index offset = do
     when (offset < 36) (STM.throwSTM (userError "invalid recovered WAL append offset"))
     (executor, assignment) <- FileExecutor.new (jobBound pool) (sharedFailure pool) path
     progress <- STM.newTVar FileExecutor.Synced
+    ref <- Queue.newFileRef path offset
     STM.writeTQueue (assignments pool) assignment
-    pure (WriteFile index executor progress (Offset offset))
+    pure (WriteFile index executor progress (Offset offset) ref)
