@@ -557,3 +557,21 @@ main = do
         recoveredRecord <- STM.atomically (STM.readTQueue replayed)
         recoveredP <- STM.atomically (WAL.readPersisted (Service.handle reopened))
         check "Linux recovery and forced metadata" (recoveredRecord == Recovery.RecoveredRecord (WSID 1) 7 "\x01" && recoveredP == WSID 1)
+    mixedQueue <- Queue.new 2 4 (WSID 0)
+    _ <- Queue.submit mixedQueue 9 (const "\x01") (const (pure ()))
+    _ <- Queue.submit mixedQueue 9 (const "\x02") (const (pure ()))
+    firstMixed <- STM.atomically (Queue.takeDispatch mixedQueue)
+    mixedEntry <- maybe (error "missing mixed entry") pure firstMixed
+    mixedRef <- STM.atomically (Queue.newFileRef path 0)
+    let mixedLen = ByteString.length (Queue.entryFrame mixedEntry)
+    STM.atomically $ do
+        Queue.commitDispatchThrough mixedQueue (WSID 1)
+        Queue.assignLocations mixedQueue [(WSID 1, mixedRef, 36, mixedLen)]
+        STM.writeTVar (Queue.fileCoverage mixedRef) (36 + fromIntegral mixedLen)
+        Queue.releaseDurable mixedQueue (WSID 1)
+    (mixedSources, mixedLease) <- STM.atomically (Queue.acquireSources mixedQueue 9 (WSID 0) (WSID 2))
+    pinnedFiles <- STM.readTVarIO (Queue.fileReaders mixedRef)
+    check "retrieval selects mixed disk and staged payloads" (case mixedSources of [Queue.DiskSource firstSource _ 36 _, Queue.MemorySource secondSource] -> Queue.entryWSID firstSource == WSID 1 && Queue.entryWSID secondSource == WSID 2 && pinnedFiles == 1; _ -> False)
+    STM.atomically (Queue.release mixedLease)
+    unpinnedFiles <- STM.readTVarIO (Queue.fileReaders mixedRef)
+    check "retrieval lease releases file pin" (unpinnedFiles == 0)
