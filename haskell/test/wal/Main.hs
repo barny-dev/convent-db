@@ -641,3 +641,14 @@ main = do
     afterCancel <- STM.atomically (Queue.readAdmission cancelQueue)
     following <- Queue.submit cancelQueue 3 (const "\x01") (const (pure ()))
     check "cancellation before publication allocates no WSID" (case cancelled of Just (Left _) -> afterCancel == WSID 0 && following == Queue.Submitted (WSID 1); _ -> False)
+    boundedFailure <- STM.newTVarIO Nothing
+    boundedCompletion <- Completion.new 1 (WSID 0) boundedFailure
+    (boundedExecutor, _) <- STM.atomically (FileExecutor.new 2 boundedFailure path)
+    boundedFirst <- STM.newTVarIO FileExecutor.Queued
+    boundedSecond <- STM.newTVarIO FileExecutor.Queued
+    STM.atomically (Completion.register boundedCompletion boundedExecutor boundedFirst (Just (WSID 1)))
+    blockedByLimit <- STM.atomically ((Completion.register boundedCompletion boundedExecutor boundedSecond (Just (WSID 2)) >> pure False) `STM.orElse` pure True)
+    STM.atomically (STM.writeTVar boundedFirst FileExecutor.Synced)
+    _ <- STM.atomically (Completion.advanceOne boundedCompletion)
+    acceptedAfterCompletion <- STM.atomically ((Completion.register boundedCompletion boundedExecutor boundedSecond (Just (WSID 2)) >> pure True) `STM.orElse` pure False)
+    check "in-flight bound releases only after ordered completion" (blockedByLimit && acceptedAfterCompletion)
