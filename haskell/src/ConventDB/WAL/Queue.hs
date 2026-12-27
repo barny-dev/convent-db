@@ -11,6 +11,7 @@ module ConventDB.WAL.Queue
     , registerCapacityWakeup
     , readAdmission
     , takeDispatch
+    , hasPending
     , commitDispatchThrough
     , FileRef (..)
     , newFileRef
@@ -522,3 +523,7 @@ releaseDurable q upper = do
                                 STM.writeTVar (slotPayload slot) Nothing
                     go (n - 1) (Position block (index + 1))
     go size start
+
+-- | Observe undispatched backlog in the dispatcher's STM snapshot.
+hasPending :: Queue -> STM Bool
+hasPending q = (> 0) <$> STM.readTVar (pending q)

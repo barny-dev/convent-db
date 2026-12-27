@@ -867,3 +867,35 @@ main = do
     check "required persistence failure wakes durability waiter" (case failedDurability of Just (Left _) -> True; _ -> False)
     failureJoined <- Timeout.timeout 5000000 (mapM MVar.takeMVar failureJoins)
     check "persistence failure terminates all workers" (case failureJoined of Just results -> any (either (const True) (const False)) results; Nothing -> False)
+    (backlogFS, _) <- Simulated.newSimulatedFS
+    backlogWrites <- MVar.newMVar (0 :: Int)
+    backlogDrained <- MVar.newEmptyMVar
+    let observeBacklog file offset bytes = do
+            FS.writeAt backlogFS file offset bytes
+            when (not (ByteString.null bytes) && ByteString.head bytes == 0x21) $ do
+                number <- MVar.modifyMVar backlogWrites (\n -> pure (n + 1, n + 1))
+                when (number == 2) (MVar.putMVar backlogDrained ())
+        backlogBackend = backlogFS {FS.writeAt = observeBacklog}
+    backlogFailure <- STM.newTVarIO Nothing
+    backlogQueue <- Queue.new 4 8 (WSID 0)
+    backlogPool <- FilePool.new backlogBackend FS.root 0 0 4 backlogFailure
+    backlogCompletion <- Completion.new 4 (WSID 0) backlogFailure
+    backlogDispatch <- Dispatch.new backlogQueue (Service.handle backlogPool) backlogCompletion (Dispatch.Config 2 60000000 16777216) (WSID 0) backlogFailure
+    _ <- Queue.submit backlogQueue 1 (const "\x01") (const (pure ()))
+    _ <- Queue.submit backlogQueue 1 (const "\x02") (const (pure ()))
+    _ <- Queue.submit backlogQueue 1 (const "\x03") (const (pure ()))
+    backlogJoins <-
+        mapM
+            ( \worker -> do
+                doneVar <- MVar.newEmptyMVar
+                _ <- forkFinally (Service.runWorker worker) (MVar.putMVar doneVar)
+                pure doneVar
+            )
+            (Service.workers backlogPool ++ Service.workers backlogDispatch)
+    drained <- Timeout.timeout 5000000 (MVar.takeMVar backlogDrained)
+    check "partial backlog drains without a second batching wait" (case drained of Just () -> True; Nothing -> False)
+    STM.atomically (Dispatch.requestStop (Service.handle backlogDispatch))
+    stoppedBacklog <- Timeout.timeout 5000000 (STM.atomically (Dispatch.awaitStopped (Service.handle backlogDispatch)))
+    check "backlog dispatcher stops" (case stoppedBacklog of Just () -> True; Nothing -> False)
+    joinedBacklog <- Timeout.timeout 5000000 (mapM MVar.takeMVar backlogJoins)
+    check "backlog workers join" (maybe False (all (either (const False) (const True))) joinedBacklog)

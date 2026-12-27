@@ -111,8 +111,8 @@ checkFailure d = do
     failed <- STM.readTVar (failure d)
     for_ failed STM.throwSTM
 
-nextBatch :: Dispatch -> IO (Maybe [Entry])
-nextBatch d = do
+nextBatch :: Dispatch -> Bool -> IO (Maybe [Entry])
+nextBatch d draining = do
     first <- STM.atomically $ do
         checkFailure d
         item <- Queue.takeDispatch (queue d)
@@ -134,7 +134,7 @@ nextBatch d = do
                 entries <- takeAvailable (batchCount (config d) - 1)
                 expired <- STM.readTVar timer
                 stopNow <- STM.readTVar (stopping d)
-                STM.check (length entries == batchCount (config d) - 1 || expired || stopNow)
+                STM.check (length entries == batchCount (config d) - 1 || expired || stopNow || draining)
                 pure entries
             pure (Just (entry : rest))
   where
@@ -163,18 +163,20 @@ startDispatch d active predecessor = case active of
     _ -> dispatchLoop d active predecessor
 
 dispatchLoop :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
-dispatchLoop d active predecessor = do
-    batch <- nextBatch d
-    case batch of
-        Nothing -> do
-            STM.atomically $ do
+dispatchLoop d = loop False
+  where
+    loop draining active predecessor = do
+        batch <- nextBatch d draining
+        case batch of
+            Nothing -> STM.atomically $ do
                 case active of
                     Nothing -> pure ()
                     Just (file, _) -> FileExecutor.finish (FilePool.fileExecutor file)
                 Completion.finish (completion d)
-        Just entries -> do
-            (active', predecessor') <- dispatchEntries d active predecessor entries
-            dispatchLoop d active' predecessor'
+            Just entries -> do
+                (active', predecessor') <- dispatchEntries d active predecessor entries
+                backlog <- STM.atomically (Queue.hasPending (queue d))
+                loop backlog active' predecessor'
 
 dispatchEntries :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> [Entry] -> IO (Maybe (WriteFile, Word64), WSID)
 dispatchEntries _ active predecessor [] = pure (active, predecessor)
