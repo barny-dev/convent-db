@@ -138,26 +138,29 @@ main = do
     assert "initialized" (loaded == root)
     trace <- IORef.newIORef ([] :: [String])
     let traced = fs {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' trace (++ ["write " ++ show offset]) >> FS.writeAt fs h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' trace (++ ["sync"]) >> FS.syncFile fs h}
-    Store.writeLifecycle traced c1
-    Store.writeLifecycle traced c2
+    badIdentity <- try (Store.writeLifecycle traced 18 (WSID 1) c1) :: IO (Either Store.CatalogError ())
+    beforeWrites <- IORef.readIORef trace
+    assert "reject invalid lifecycle before writing" (isLeft badIdentity && null beforeWrites)
+    Store.writeLifecycle traced 17 (WSID 1) c1
+    Store.writeLifecycle traced 5 (WSID 2) c2
     operations <- IORef.readIORef trace
     assert "ordered page writes" (operations == ["write 4096", "sync", "write 4096", "sync"])
     loaded2 <- Store.load fs
     assert "reopen" (Catalog.enumerate (WSID 2) loaded2 == Catalog.enumerate (WSID 2) r2)
     Simulated.injectFault control "syncFile" 1 (Fail OtherIOError)
-    result <- try (Store.writeLifecycle fs cd) :: IO (Either FS.FSException ())
+    result <- try (Store.writeLifecycle fs 17 (WSID 3) cd) :: IO (Either FS.FSException ())
     assert "sync failure propagated" (isLeft result)
     let catalogPath = FS.root FS.</> either error id (FS.fileName "catalog") FS.</> either error id (FS.fileName "catalog.dat")
     FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.writeAt fs h (Offset 4096) (ByteString.replicate 4096 255)
     corrupted <- try (Store.load fs) :: IO (Either Store.CatalogError Catalog.Root)
     assert "corrupt untouched page rejected" (isLeft corrupted)
-    Store.writeLifecycle fs c2
+    Store.writeLifecycle fs 5 (WSID 2) c2
     repaired <- Store.load fs
     assert "replay repairs damaged page" (Catalog.enumerate (WSID 2) repaired == Catalog.enumerate (WSID 2) r2)
     FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.setFileSize fs h (FS.Size 4097)
     short <- try (Store.load fs) :: IO (Either Store.CatalogError Catalog.Root)
     assert "short extent rejected" (isLeft short)
-    Store.writeLifecycle fs c2
+    Store.writeLifecycle fs 5 (WSID 2) c2
     FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.writeAt fs h (Offset 8192) "stale"
     _ <- Store.load fs
     (growthFS, _) <- Simulated.newSimulatedFS
@@ -171,7 +174,7 @@ main = do
         FS.writeAt growthFS h (Offset 8192) (ByteString.replicate 4096 255)
     growthTrace <- IORef.newIORef ([] :: [String])
     let tracedGrowth = growthFS {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' growthTrace (++ ["write " ++ show offset]) >> FS.writeAt growthFS h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' growthTrace (++ ["sync"]) >> FS.syncFile growthFS h}
-    Store.writeLifecycle tracedGrowth growthContent
+    Store.writeLifecycle tracedGrowth 1000 (WSID 100) growthContent
     growthOperations <- IORef.readIORef growthTrace
     assert "growth ordering" (growthOperations == ["write 8192", "write 0", "sync"])
     recoveredGrowth <- Store.load growthFS
@@ -182,7 +185,7 @@ main = do
     bracket_ (Directory.createDirectory linuxPath) (Directory.removePathForcibly linuxPath) $ do
         linuxFS <- Linux.newLinuxFS linuxPath
         Store.initialize linuxFS
-        Store.writeLifecycle linuxFS c1
+        Store.writeLifecycle linuxFS 17 (WSID 1) c1
         linuxRoot <- Store.load linuxFS
         assert "Linux reopen" (Catalog.enumerate (WSID 1) linuxRoot == Catalog.enumerate (WSID 1) r1)
     (walFS, _) <- Simulated.newSimulatedFS

@@ -14,6 +14,8 @@ import ConventDB.Catalog.Page qualified as Page
 import ConventDB.FS (FS, Offset (Offset), OpenMode (CreateNew, ReadOnly, ReadWrite), Path, Size (Size))
 import ConventDB.FS qualified as FS
 import ConventDB.Storage.Content (CatalogCreate (CatalogCreate), CatalogDelete (CatalogDelete), Content (Create, Data, Delete))
+import ConventDB.Storage.Content qualified as Content
+import ConventDB.WSID (WSID)
 import Data.Word (Word64)
 
 newtype CatalogError = CatalogError String deriving (Eq, Show)
@@ -55,9 +57,11 @@ load fs = FS.withFile fs path ReadOnly $ \handle -> do
 
 -- Exact WAL images are applied without consulting damaged old pages. File sync
 -- completes only the catalog effect; unit durability remains the caller's duty.
-writeLifecycle :: FS f -> Content -> IO ()
-writeLifecycle fs content = do
-    (page, meta) <- case content of
+writeLifecycle :: FS f -> Word64 -> WSID -> Content -> IO ()
+writeLifecycle fs suid wsid content = do
+    encoded <- validate (Content.encode content)
+    checked <- validate (Content.decode suid wsid encoded)
+    (page, meta) <- case checked of
         Create (CatalogCreate _ p m) _ -> pure (p, m)
         Delete (CatalogDelete _ p) -> pure (p, Nothing)
         Data _ -> throwIO (CatalogError "DATA has no catalog effect")
