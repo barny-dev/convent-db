@@ -1,0 +1,216 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Control.Concurrent.STM qualified as STM
+import Control.Exception (bracket_, try)
+import Control.Monad (foldM, unless)
+import ConventDB.CRC32C qualified as CRC32C
+import ConventDB.Catalog qualified as Catalog
+import ConventDB.Catalog.Page qualified as Page
+import ConventDB.Catalog.Store qualified as Store
+import ConventDB.FS (FSError (OtherIOError), Offset (Offset))
+import ConventDB.FS qualified as FS
+import ConventDB.FS.Linux qualified as Linux
+import ConventDB.FS.Simulated (Fault (Fail))
+import ConventDB.FS.Simulated qualified as Simulated
+import ConventDB.Metadata qualified as Metadata
+import ConventDB.Service qualified as Service
+import ConventDB.Storage.Content (Content (Data))
+import ConventDB.Storage.Content qualified as Content
+import ConventDB.WAL qualified as WAL
+import ConventDB.WSID (WSID (WSID))
+import Data.Bits (shiftR, xor)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
+import Data.IORef qualified as IORef
+import Data.Maybe (isJust, isNothing)
+import Data.Word (Word32, Word64)
+import System.Directory qualified as Directory
+import System.FilePath qualified as FilePath
+import System.Posix.Process (getProcessID)
+
+assert :: String -> Bool -> IO ()
+assert label ok = unless ok (error label)
+right :: Either String a -> IO a
+right = either error pure
+isLeft :: Either a b -> Bool
+isLeft (Left _) = True
+isLeft _ = False
+le32 :: Word32 -> ByteString
+le32 n = ByteString.pack [fromIntegral (n `shiftR` (8 * i)) | i <- [0 .. 3]]
+le64 :: Word64 -> ByteString
+le64 n = ByteString.pack [fromIntegral (n `shiftR` (8 * i)) | i <- [0 .. 7]]
+replace :: Int -> ByteString -> ByteString -> ByteString
+replace n patch bytes = ByteString.take n bytes <> patch <> ByteString.drop (n + ByteString.length patch) bytes
+sealPage :: ByteString -> ByteString
+sealPage bytes = replace 60 (le32 (CRC32C.crc32c (ByteString.take 60 bytes <> ByteString.drop 64 bytes))) bytes
+create :: Word64 -> Word64 -> Catalog.Root -> IO (ByteString, Catalog.Root, Content)
+create suid wsid root = right (Catalog.prepareCreate suid 1 1 "abc" root >>= Catalog.materialize (WSID wsid))
+
+main :: IO ()
+main = do
+    root <- right Catalog.empty
+    let meta = Page.metaBytes (Catalog.metaPage root)
+        metaHead = "CVDB-CAT" <> le64 2 <> ByteString.replicate 4076 0
+        expectedMeta = metaHead <> le32 (CRC32C.crc32c metaHead)
+        descriptorHead = le64 1 <> ByteString.replicate 4088 0
+        expectedPage = sealPage descriptorHead
+    assert "META independent fixture" (meta == expectedMeta)
+    assert "descriptor independent fixture" (map Page.descriptorBytes (Catalog.pages root) == [expectedPage])
+    let changed = replace 8 "\1" expectedPage
+    assert "header checksum covers left side" (isLeft (Page.decodeDescriptorPage 1 changed))
+    assert "checksum covers slots" (isLeft (Page.decodeDescriptorPage 1 (replace 100 "\1" expectedPage)))
+    assert "semantic reserved check" (isLeft (Page.decodeDescriptorPage 1 (sealPage changed)))
+    (first, r1, c1) <- create 17 1 root
+    let descriptorFixture = le64 17 <> le32 1 <> le32 1 <> le64 1 <> le64 0 <> "\1" <> ByteString.replicate 31 0
+        createdPage = sealPage (replace 64 descriptorFixture expectedPage)
+        createFixture = "\1\0" <> createdPage <> le32 3 <> "abc"
+    assert "independent CREATE fixture" (first == createFixture)
+    let badType = sealPage (replace 72 (le32 0) createdPage)
+        badReserve = sealPage (replace 97 "\1" createdPage)
+        badState = sealPage (replace 96 "\4" createdPage)
+    assert "zero type rejected" (isLeft (Page.decodeDescriptorPage 1 badType))
+    assert "slot reserve rejected" (isLeft (Page.decodeDescriptorPage 1 badReserve))
+    assert "unknown state rejected" (isLeft (Page.decodeDescriptorPage 1 badState))
+    assert "bad placement" (isLeft (Page.decodeDescriptorPage 2 createdPage))
+    let badFree = sealPage (replace 64 "\1" expectedPage)
+        changedMeta = replace 20 "\1" expectedMeta
+        validCrcBadMeta = replace 4092 (le32 (CRC32C.crc32c (ByteString.take 4092 changedMeta))) changedMeta
+    assert "FREE must be zero" (isLeft (Page.decodeDescriptorPage 1 badFree))
+    assert "META reserved bytes" (isLeft (Page.decodeMeta validCrcBadMeta))
+    assert "META checksum" (isLeft (Page.decodeMeta (replace 100 "\1" expectedMeta)))
+    assert "CREATE size" (ByteString.length first == 4105)
+    emptyPlan <- right (Catalog.prepareCreate 18 1 1 "" root)
+    (emptyBytes, _, emptyContent) <- right (Catalog.materialize (WSID 1) emptyPlan)
+    assert "empty CREATE" (ByteString.length emptyBytes == 4102 && Content.decode 18 (WSID 1) emptyBytes == Right emptyContent)
+    assert "CREATE tag" (ByteString.take 2 first == "\1\0")
+    assert "CREATE roundtrip" (Content.decode 17 (WSID 1) first == Right c1)
+    page1 <- case Catalog.pages r1 of
+        [page] -> pure page
+        _ -> error "expected one descriptor page"
+    let descriptor = Catalog.retainedLookup 17 r1
+    case descriptor of
+        Nothing -> error "missing fixture"
+        Just d -> do
+            duplicate <- right (Page.putDescriptor 1 d page1)
+            assert "duplicate identities rejected" (isLeft (Catalog.recover (Catalog.metaPage r1) [duplicate]))
+    assert "invalid target slot" (isLeft (Content.decode 17 (WSID 1) (replace 1 "\63" first)))
+    assert "outer SUID" (isLeft (Content.decode 18 (WSID 1) first))
+    assert "outer WSID" (isLeft (Content.decode 17 (WSID 2) first))
+    assert "bad length" (isLeft (Content.decode 17 (WSID 1) (ByteString.take 4104 first)))
+    assert "bad remainder" (isLeft (Content.decode 17 (WSID 1) (first <> "x")))
+    (_second, r2, c2) <- create 5 2 r1
+    let plan = Catalog.prepareCreate 6 1 1 "" r2
+    p <- right plan
+    assert "builder deterministic" (Catalog.materialize (WSID 3) p == Catalog.materialize (WSID 3) p)
+    assert "earlier root unchanged" (length (Catalog.enumerate (WSID 99) r1) == 1)
+    assert "ordered enumeration" (map Page.descriptorSuid (Catalog.enumerate (WSID 2) r2) == [5, 17])
+    dp <- right (Catalog.prepareDelete 17 r2)
+    (deleted, r3, cd) <- right (Catalog.materialize (WSID 3) dp)
+    let descriptorTombstone = le64 17 <> le32 1 <> le32 1 <> le64 1 <> le64 3 <> "\2" <> ByteString.replicate 31 0
+        secondDescriptor = le64 5 <> le32 1 <> le32 1 <> le64 2 <> le64 0 <> "\1" <> ByteString.replicate 31 0
+        deletedPage = sealPage (replace 128 secondDescriptor (replace 64 descriptorTombstone expectedPage))
+    assert "independent DELETE fixture" (deleted == "\2\0" <> deletedPage)
+    assert "DELETE size" (ByteString.length deleted == 4098)
+    assert "DELETE roundtrip" (Content.decode 17 (WSID 3) deleted == Right cd)
+    assert "immediate cutoff" (isNothing (Catalog.lookupVisible 17 (WSID 2) r2 r3))
+    assert "retained tombstone" (case Catalog.retainedLookup 17 r3 of Just d -> Page.descriptorState d == Page.Tombstone (WSID 3); _ -> False)
+    assert "pending enumeration" (map Page.descriptorSuid (Catalog.enumerate (WSID 2) r3) == [5, 17])
+    assert "published enumeration" (map Page.descriptorSuid (Catalog.enumerate (WSID 3) r3) == [5])
+    assert "reuse rejected below P" (isLeft (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 2) True) r3))
+    assert "reuse rejected without cleanup" (isLeft (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 3) False) r3))
+    reusable <- right (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 3) True) r3)
+    assert "stale cleanup" (isLeft (Catalog.enableReuse 17 (WSID 4) (Catalog.ReuseEvidence True (WSID 4) True) reusable))
+    r63 <- foldM (\r n -> do (_, next, _) <- create (100 + n) (10 + n) r; pure next) root [0 .. 62]
+    deleteFull <- right (Catalog.prepareDelete 100 r63)
+    (_, fullDeleted, _) <- right (Catalog.materialize (WSID 99) deleteFull)
+    fullReusable <- right (Catalog.enableReuse 100 (WSID 99) (Catalog.ReuseEvidence True (WSID 99) True) fullDeleted)
+    (_, reused, _) <- create 999 100 fullReusable
+    assert "reuse avoids growth" (Page.allocatedPages (Catalog.metaPage reused) == 2 && isNothing (Catalog.retainedLookup 100 reused))
+    assert "new identity in reused slot" (isJust (Catalog.retainedLookup 999 reused))
+    assert "stale cleanup after reuse" (isLeft (Catalog.enableReuse 100 (WSID 99) (Catalog.ReuseEvidence True (WSID 99) True) reused))
+    (growth, r64, growthContent) <- create 1000 100 r63
+    assert "growth" (Page.allocatedPages (Catalog.metaPage r64) == 3 && ByteString.length growth == 4105 + 4096)
+    (fs, control) <- Simulated.newSimulatedFS
+    Store.initialize fs
+    loaded <- Store.load fs
+    assert "initialized" (loaded == root)
+    trace <- IORef.newIORef ([] :: [String])
+    let traced = fs {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' trace (++ ["write " ++ show offset]) >> FS.writeAt fs h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' trace (++ ["sync"]) >> FS.syncFile fs h}
+    Store.writeLifecycle traced c1
+    Store.writeLifecycle traced c2
+    operations <- IORef.readIORef trace
+    assert "ordered page writes" (operations == ["write 4096", "sync", "write 4096", "sync"])
+    loaded2 <- Store.load fs
+    assert "reopen" (Catalog.enumerate (WSID 2) loaded2 == Catalog.enumerate (WSID 2) r2)
+    Simulated.injectFault control "syncFile" 1 (Fail OtherIOError)
+    result <- try (Store.writeLifecycle fs cd) :: IO (Either FS.FSException ())
+    assert "sync failure propagated" (isLeft result)
+    let catalogPath = FS.root FS.</> either error id (FS.fileName "catalog") FS.</> either error id (FS.fileName "catalog.dat")
+    FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.writeAt fs h (Offset 4096) (ByteString.replicate 4096 255)
+    corrupted <- try (Store.load fs) :: IO (Either Store.CatalogError Catalog.Root)
+    assert "corrupt untouched page rejected" (isLeft corrupted)
+    Store.writeLifecycle fs c2
+    repaired <- Store.load fs
+    assert "replay repairs damaged page" (Catalog.enumerate (WSID 2) repaired == Catalog.enumerate (WSID 2) r2)
+    FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.setFileSize fs h (FS.Size 4097)
+    short <- try (Store.load fs) :: IO (Either Store.CatalogError Catalog.Root)
+    assert "short extent rejected" (isLeft short)
+    Store.writeLifecycle fs c2
+    FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.writeAt fs h (Offset 8192) "stale"
+    _ <- Store.load fs
+    (growthFS, _) <- Simulated.newSimulatedFS
+    Store.initialize growthFS
+    fullPage <- case Catalog.pages r63 of
+        [page] -> pure page
+        _ -> error "expected one full descriptor page"
+    FS.withFile growthFS catalogPath FS.ReadWrite $ \h -> do
+        FS.writeAt growthFS h (Offset 4096) (Page.descriptorBytes fullPage)
+        FS.writeAt growthFS h (Offset 0) (ByteString.replicate 4096 255)
+        FS.writeAt growthFS h (Offset 8192) (ByteString.replicate 4096 255)
+    growthTrace <- IORef.newIORef ([] :: [String])
+    let tracedGrowth = growthFS {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' growthTrace (++ ["write " ++ show offset]) >> FS.writeAt growthFS h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' growthTrace (++ ["sync"]) >> FS.syncFile growthFS h}
+    Store.writeLifecycle tracedGrowth growthContent
+    growthOperations <- IORef.readIORef growthTrace
+    assert "growth ordering" (growthOperations == ["write 8192", "write 0", "sync"])
+    recoveredGrowth <- Store.load growthFS
+    assert "growth replay repairs META and descriptor" (Catalog.enumerate (WSID 100) recoveredGrowth == Catalog.enumerate (WSID 100) r64)
+    directory <- Directory.getTemporaryDirectory
+    pid <- getProcessID
+    let linuxPath = directory FilePath.</> ("convent-catalog-" ++ show pid)
+    bracket_ (Directory.createDirectory linuxPath) (Directory.removePathForcibly linuxPath) $ do
+        linuxFS <- Linux.newLinuxFS linuxPath
+        Store.initialize linuxFS
+        Store.writeLifecycle linuxFS c1
+        linuxRoot <- Store.load linuxFS
+        assert "Linux reopen" (Catalog.enumerate (WSID 1) linuxRoot == Catalog.enumerate (WSID 1) r1)
+    (walFS, _) <- Simulated.newSimulatedFS
+    Metadata.createReclamation walFS
+    let walPath = FS.root FS.</> either error id (FS.fileName "wal")
+    FS.createDirectory walFS walPath
+    service <- WAL.start walFS walPath (WAL.defaultConfig {WAL.queueCapacity = 1}) (const (pure ())) (const (pure ()))
+    let wal = Service.handle service
+    hook <- STM.newTVarIO Nothing
+    walPlan <- right (Catalog.prepareCreate 44 1 1 "abc" root)
+    let builder w = case Catalog.materialize w walPlan of
+            Right (frame, _, _) -> frame
+            Left err -> error err
+    submitted <- WAL.submit wal 44 builder (STM.writeTVar hook . Just)
+    assert "WAL builder accepted" (submitted == WAL.Submitted (WSID 1))
+    observed <- STM.readTVarIO hook
+    assert "WAL success hook" (observed == Just (WSID 1))
+    growthPlan <- right (Catalog.prepareCreate 1000 1 1 "abc" r63)
+    rejectedHook <- STM.newTVarIO False
+    let growthBuilder w = case Catalog.materialize w growthPlan of
+            Right (frame, _, _) -> frame
+            Left err -> error err
+    rejected <- WAL.submit wal 1000 growthBuilder (const (STM.writeTVar rejectedHook True))
+    rejectedCalled <- STM.readTVarIO rejectedHook
+    assert "rejected growth preserves state and gate" (rejected == WAL.AtCapacity && not rejectedCalled && Page.allocatedPages (Catalog.metaPage r63) == 2)
+    (_, installed, _) <- right (Catalog.materialize (WSID 1) walPlan)
+    assert "install after acceptance" (isJust (Catalog.retainedLookup 44 installed))
+    assert "DATA golden" (Content.encode (Data "xyz") == Right "\3xyz" && Content.decode 0 (WSID 0) "\3xyz" == Right (Data "xyz"))
+    assert "unknown tag" (isLeft (Content.decode 0 (WSID 0) "\0"))
+    assert "checksum variation" (CRC32C.crc32c meta /= (CRC32C.crc32c meta `xor` 1))
+    putStrLn "catalog tests passed"

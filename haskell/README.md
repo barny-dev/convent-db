@@ -29,3 +29,25 @@ future cross-component checks are recorded in `METADATA-FOLLOWUPS.md`.
 
 See [STYLE.md](STYLE.md) for Haskell formatting, module/import conventions,
 and the pinned tools to run before submitting changes.
+
+### Catalog component
+
+`ConventDB.Catalog` holds immutable admitted roots and prepares lifecycle plans.
+`Catalog.Page` validates and preserves packed images, `Storage.Content` handles
+common WAL envelopes while leaving storage payloads opaque, and `Catalog.Store`
+loads the recovered extent and persists individual lifecycle images. The caller
+must serialize catalog admission turns, validate type-owned payloads, and provide
+globally fresh SUIDs. A successful WAL submission closes the DELETE gate in its
+success hook; the caller then installs the materialized root before releasing the
+turn. Discard a plan on rejection. Candidate WSIDs supplied by WAL must follow all
+previous admissions. Protect the handoff from asynchronous cancellation.
+
+The caller supplies a publication frontier that already accounts for WAL
+durability, lifecycle order and storage-unit readiness, and must consult the
+current deletion gate for ordinary access. Reuse evidence represents a durable
+tombstone, persisted reclamation covering its DELETE, and completed exclusive,
+durable removal for that exact identity. Recovery must replay lifecycle images in
+WSID order before loading and binding the recovered catalog. File jobs must be
+WAL-durable and serialized in WSID order; their sync covers catalog effects only.
+Unit initialization, deletion, read durability, scheduling and the startup
+barrier are integration responsibilities and are not implemented here.
