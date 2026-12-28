@@ -64,6 +64,9 @@ startup bound baseline events = do
     apply _ (Data _ (Change _ snapshot)) = Right (Just snapshot)
     apply current (Delete _) = Right current
 
+-- The caller keeps reads blocked until a lost readable pair is restored and
+-- eligible publication has caught up through the previously available state.
+-- It retains the DELETE cutoff even when DELETE is absent from the input.
 -- applied-through is unknown for a lazily loaded file. Only in this runtime
 -- path, versions at or below that file version are already represented.
 runtime :: Binding -> Maybe (Maybe WSID, Snapshot) -> WSID -> WSID -> Maybe WSID -> [Event] -> Either String Reconstructed

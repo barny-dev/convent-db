@@ -78,8 +78,12 @@ it prevents new access but does not discard earlier pending or file work. Preser
 owned read snapshots held before deletion.
 
 File installation is serialized by the caller using `selectInstall` and
-`completeInstall`; after an unsuccessful file operation use `failInstall` and
-retry. A selected WSID is not reportable until the caller confirms catalog CREATE
+`completeInstall`. On required persistence failure or an uncertain outcome, the
+supervisor must stop database execution: do not report progress, accept new
+ordinary work, or turn admitted work into a rejection. `failInstall` only clears
+bookkeeping for safely aborted jobs or isolated test/recovery bookkeeping; it
+does not authorize live retry. Namespace retries remain available after restart.
+A selected WSID is not reportable until the caller confirms catalog CREATE
 persistence. Startup recovery instead folds every captured input, installs the
 final state without ordinary receipts, and participates in the whole-span
 barrier. Before runtime reconstruction the caller pauses admission and obtains
@@ -87,7 +91,9 @@ protected decoded inputs through the retained last admission handle. Finish or
 abort any in-flight file job before restoring the state, and retain the last
 completed file WSID and catalog CREATE completion for `restore`. A
 `WAL.Entry.entryFrame` contains framed bytes, not a Cell DATA body: decode the
-existing WAL frame and common content before calling Cell codecs. Preserve any
+frame using `WAL.entryContent`, then decode common content and the Cell body.
+Keep reads blocked during lost-state restoration until required eligible
+publication has caught up through the previously available state. Preserve any
 admitted deletion cutoff across reconstruction. Reclamation, exclusive removal,
 lifecycle routing, the worker scheduler and the startup coordinator remain the
 caller's responsibilities.

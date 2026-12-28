@@ -104,7 +104,10 @@ prepare expected bytes state = do
 planContent :: Plan -> ByteString
 planContent (Plan _ _ _ content) = content
 
--- Commit immediately after successful WAL submission while still holding the turn.
+{- | Commit immediately after successful WAL submission while still holding the
+turn. An error here indicates an internal or reconstruction failure; an
+already admitted write cannot become an ordinary rejection.
+-}
 commit :: WSID -> Plan -> State -> Either Error State
 commit wsid (Plan bound previous value _) state = do
     let Snapshot current _ = headSnapshot state
@@ -141,6 +144,10 @@ completeInstall wsid state = case inflight state of
             Right state {inflight = Nothing, completed = Just wsid}
     _ -> Left InvalidCompletion
 
+{- | Clear bookkeeping only for a safely aborted job or isolated recovery/test
+bookkeeping. Required or uncertain persistence failure requires the database
+supervisor to stop execution; this function does not authorize live retry.
+-}
 failInstall :: WSID -> State -> Either Error State
 failInstall wsid state = case inflight state of
     Just (actual, _) | actual == wsid -> Right state {inflight = Nothing}

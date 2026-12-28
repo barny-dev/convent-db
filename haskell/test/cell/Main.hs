@@ -1,13 +1,13 @@
 module Main (main) where
 
 import Control.Concurrent.STM qualified as STM
-import Control.Exception (bracket, try)
-import Control.Monad (unless)
+import Control.Exception (bracket, throwIO, try)
+import Control.Monad (unless, when)
 import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.Catalog.Page (Descriptor (Descriptor), SlotState (Active))
 import ConventDB.Cell (Event (Create, Data, Delete))
 import ConventDB.Cell qualified as Cell
-import ConventDB.FS (FSError (OtherIOError), FSException, Offset (Offset), OpenMode (ReadWrite), Size (Size))
+import ConventDB.FS (FSError (OtherIOError, PermissionDenied), FSException (FSException), Offset (Offset), OpenMode (ReadWrite), Size (Size))
 import ConventDB.FS qualified as FS
 import ConventDB.FS.Linux qualified as Linux
 import ConventDB.FS.Simulated (Fault (Fail))
@@ -20,6 +20,7 @@ import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.IORef qualified as IORef
 import Data.Maybe (isNothing)
 import Data.Word (Word32, Word64)
 import System.Directory qualified as Directory
@@ -73,14 +74,27 @@ main = do
     check "oversize" (bad (Cell.snapshot 0 (ByteString.replicate 65537 0)))
     let maximumValue = cellValue 42 (ByteString.replicate 65536 0)
     maxBytes <- right (Cell.encodeFile bound maximumValue)
-    check "maximum CREATE" (not (bad (Cell.createPayload (ByteString.replicate 65536 0))) && bad (Cell.createPayload (ByteString.replicate 65537 0)))
+    maxCreate <- right (Cell.createPayload (ByteString.replicate 65536 0))
+    let maxCreateBytes = encodeValue (createCodec codecs) maxCreate
+    check "maximum CREATE" (ByteString.length maxCreateBytes == 65536 && decodeValue (createCodec codecs) maxCreateBytes == Right maxCreate && bad (Cell.createPayload (ByteString.replicate 65537 0)))
     check "maximum payload" (ByteString.length maxBytes == 65604 && Cell.decodeFile bound maxBytes == Right maximumValue)
     check "DATA wrong creation" (bad (decodeValue (changeCodec codecs) (le 8 (2 :: Word64) <> ByteString.drop 8 dataFixture)))
     state <- right (Cell.initial bound (WSID 1) bytes)
     let ready = Cell.publish (WSID 1) state
     emptyCreate <- right (Cell.createPayload ByteString.empty)
     check "empty value codec" (decodeValue (createCodec codecs) ByteString.empty == Right emptyCreate)
-    check "maximum DATA content size" (ByteString.length (encodeValue (changeCodec codecs) (Cell.change (WSID 1) maximumValue)) + 1 == 65557)
+    let maxBody = encodeValue (changeCodec codecs) (Cell.change (WSID 1) maximumValue)
+        emptyBody = encodeValue (changeCodec codecs) (Cell.change (WSID 1) (cellValue 0 ByteString.empty))
+        dataWithLength n = ByteString.take 16 dataFixture <> le 4 n <> ByteString.drop 20 dataFixture
+    maxContent <- right (Content.encode 12 (WSID 9) (Content.Data maxBody))
+    check "maximum DATA round trip" (ByteString.length maxContent == 65557 && Content.decode 12 (WSID 9) maxContent == Right (Content.Data maxBody) && decodeValue (changeCodec codecs) maxBody == Right (Cell.change (WSID 1) maximumValue))
+    check "empty DATA round trip" (ByteString.length emptyBody == 20 && decodeValue (changeCodec codecs) emptyBody == Right (Cell.change (WSID 1) (cellValue 0 ByteString.empty)))
+    check "short DATA fields" (all (bad . decodeValue (changeCodec codecs) . (`ByteString.take` dataFixture)) [0 .. 19])
+    check "DATA invalid lengths" (all (bad . decodeValue (changeCodec codecs) . dataWithLength) ([0, 2, 4, 65537, maxBound] :: [Word32]))
+    check "DATA trailing" (bad (decodeValue (changeCodec codecs) (ByteString.snoc dataFixture 0)))
+    emptyFile <- right (Cell.encodeFile bound (cellValue 0 ByteString.empty))
+    check "empty file exact length" (ByteString.length emptyFile == 68 && Cell.decodeFile bound emptyFile == Right (cellValue 0 ByteString.empty))
+    check "truncated file" (all (bad . Cell.decodeFile bound . (`ByteString.take` fixture)) [0, 20, 63, 64, 66, 70])
     identicalPlan <- right (Cell.prepareWrite 0 bytes ready)
     identicalState <- right (Cell.commit (WSID 2) identicalPlan ready)
     check "identical bytes still increment" (Cell.readSnapshot (Cell.publish (WSID 2) identicalState) == Cell.ReadSnapshot (cellValue 1 bytes))
@@ -134,10 +148,44 @@ main = do
     check "only one install" (case Cell.selectInstall selected of Left Cell.InstallInFlight -> True; _ -> False)
     check "cannot complete wrong job" (case Cell.completeInstall (WSID 8) selected of Left Cell.InvalidCompletion -> True; _ -> False)
     failedJob <- right (Cell.failInstall (WSID 9) selected)
-    check "failed file job is retryable" (case Cell.selectInstall failedJob of Right (Just _) -> True; _ -> False)
+    check "failed file job cannot report or complete" (isNothing (fst (Cell.reportable True failedJob)) && bad (Cell.completeInstall (WSID 9) failedJob))
+    check "isolated bookkeeping can select again" (case Cell.selectInstall failedJob of Right (Just _) -> True; _ -> False)
     deletedPending <- right (Cell.closeGate (WSID 10) nine)
     check "pending deletion blocks fresh reads" (Cell.readSnapshot deletedPending == Cell.ReadDeleted)
     check "pending deletion preserves earlier publication" (Cell.readSnapshot (Cell.publish (WSID 9) deletedPending) == Cell.ReadDeleted)
+    -- Hold the older file job while a nonconsecutive successor becomes visible.
+    olderPlan <- right (Cell.prepareWrite 7 (ByteString.singleton 8) sevenState)
+    olderAdmitted <- right (Cell.commit (WSID 11) olderPlan sevenState)
+    let olderVisible = Cell.publish (WSID 11) olderAdmitted
+    ((olderWSID, olderSnapshot), olderInFlight) <- maybe (fail "missing older install") pure =<< right (Cell.selectInstall olderVisible)
+    newerPlan <- right (Cell.prepareOverwrite (ByteString.singleton 9) olderInFlight)
+    newerAdmitted <- right (Cell.commit (WSID 17) newerPlan olderInFlight)
+    closedWithPending <- right (Cell.closeGate (WSID 20) newerAdmitted)
+    let newerVisible = Cell.publish (WSID 17) closedWithPending
+    check "delete blocks new access and writes" (Cell.readSnapshot newerVisible == Cell.ReadDeleted && bad (Cell.prepareOverwrite bytes newerVisible))
+    check "protected snapshot survives delete" (olderSnapshot == cellValue 8 (ByteString.singleton 8))
+    check "older file remains exclusive" (case Cell.selectInstall newerVisible of Left Cell.InstallInFlight -> True; _ -> False)
+    check "wrong completion rejected" (bad (Cell.completeInstall (WSID 17) newerVisible))
+    olderDone <- right (Cell.completeInstall olderWSID newerVisible)
+    check "catalog still gates old completion" (isNothing (fst (Cell.reportable False olderDone)))
+    let (oldReport, olderReported) = Cell.reportable True olderDone
+    check "old completion report" (oldReport == Just (WSID 11))
+    ((newerWSID, _), newerInFlight) <- maybe (fail "missing newer install") pure =<< right (Cell.selectInstall olderReported)
+    newerDone <- right (Cell.completeInstall newerWSID newerInFlight)
+    check "new completion and stale rejection" (newerWSID == WSID 17 && fst (Cell.reportable True newerDone) == Just (WSID 17) && bad (Cell.completeInstall olderWSID newerDone) && bad (Cell.completeInstall newerWSID newerDone))
+    check "no stale initialization" (Cell.selectInstall newerDone == Right Nothing)
+    let durableImages = [Data (WSID 11) (Cell.change (WSID 1) (cellValue 8 (ByteString.singleton 8))), Data (WSID 17) (Cell.change (WSID 1) (cellValue 9 (ByteString.singleton 9))), Data (WSID 23) (Cell.change (WSID 1) (cellValue 10 bytes))]
+    lost <- right (Cell.runtime bound Nothing (WSID 17) (WSID 23) Nothing durableImages)
+    lostState <- right (Cell.restore bound Nothing True lost)
+    check "lost state restores first durable image and admitted head" (Cell.readSnapshot lostState == Cell.ReadSnapshot (cellValue 8 (ByteString.singleton 8)) && bad (Cell.prepareWrite 9 bytes lostState) && not (bad (Cell.prepareWrite 10 bytes lostState)))
+    let caughtUp = Cell.publish (WSID 17) lostState
+    check "reconstruction publishes eligible successor separately" (Cell.readSnapshot caughtUp == Cell.ReadSnapshot (cellValue 9 (ByteString.singleton 9)))
+    ((recoveredWSID, _), recoveredInFlight) <- maybe (fail "missing recovered install") pure =<< right (Cell.selectInstall caughtUp)
+    recoveredDone <- right (Cell.completeInstall recoveredWSID recoveredInFlight)
+    check "reconstructed completion reports durable image" (recoveredWSID == WSID 17 && fst (Cell.reportable True recoveredDone) == Just (WSID 17))
+    volatileOnly <- right (Cell.runtime bound (Just (Nothing, cellValue 8 bytes)) (WSID 11) (WSID 23) Nothing [Data (WSID 23) (Cell.change (WSID 1) (cellValue 9 bytes))])
+    volatileState <- right (Cell.restore bound Nothing True volatileOnly)
+    check "stored baseline with volatile suffix" (Cell.readSnapshot volatileState == Cell.ReadSnapshot (cellValue 8 bytes) && not (bad (Cell.prepareWrite 9 bytes volatileState)) && Cell.selectInstall volatileState == Right Nothing)
     exhausted <- right (Cell.runtime bound (Just (Just (WSID 7), cellValue maxBound bytes)) (WSID 7) (WSID 7) Nothing [])
     exhaustedState <- right (Cell.restore bound Nothing False exhausted)
     check "counter exhaustion" (case Cell.prepareOverwrite bytes exhaustedState of Left Cell.VersionExhausted -> True; _ -> False)
@@ -168,6 +216,12 @@ main = do
     recovered <- right (Cell.startup bound Nothing [e2, e3])
     Cell.install fs bound recovered
     Cell.open fs bound >>= check "DATA redo overwrites torn file" . (== cellValue 2 bytes)
+    replayed <- right (Cell.startup bound (Just recovered) [e2, e3])
+    Cell.install fs bound replayed
+    Cell.open fs bound >>= check "repeated startup install" . (== cellValue 2 bytes)
+    (emptyFS, _) <- Simulated.newSimulatedFS
+    Cell.install emptyFS bound recovered
+    Cell.open emptyFS bound >>= check "startup installs absent file" . (== cellValue 2 bytes)
     Simulated.injectFault control "syncDirectory" 1 (Fail OtherIOError)
     namespaceFailure <- try (Cell.install fs bound snapshot) :: IO (Either FSException ())
     check "directory retry barrier failure" (bad namespaceFailure)
@@ -184,6 +238,87 @@ main = do
     check "retry after unlink" (bad removalFailure)
     Cell.remove fs bound (WSID 4) (WSID 4) True True
     Cell.remove fs bound (WSID 4) (WSID 4) True True
+    -- These wrappers model a namespace change followed by a failed parent
+    -- barrier. They test call ordering, not torn writes or hardware crashes.
+    let suPath = FS.root FS.</> component "su"
+        unitPath = suPath FS.</> component "000000000000000c"
+        barrierError path = FSException "parent sync" (Just path) OtherIOError "injected after namespace mutation"
+        namespaceScenario target expectedParent = do
+            (baseFS, _) <- Simulated.newSimulatedFS
+            armed <- IORef.newIORef True
+            trace <- IORef.newIORef []
+            let record op path = IORef.modifyIORef' trace (++ [(op, path)])
+                wrapped =
+                    baseFS
+                        { FS.createDirectory = \path -> do
+                            record "create" path
+                            FS.createDirectory baseFS path
+                            fire <- IORef.readIORef armed
+                            when (fire && path == target) $
+                                IORef.writeIORef armed False >> throwIO (barrierError expectedParent)
+                        , FS.listDirectory = \path -> record "list" path >> FS.listDirectory baseFS path
+                        , FS.syncDirectory = \path -> record "sync" path >> FS.syncDirectory baseFS path
+                        }
+            failure <- try (Cell.install wrapped bound snapshot) :: IO (Either FSException ())
+            check "create followed by barrier failure" (bad failure)
+            IORef.writeIORef trace []
+            Cell.install wrapped bound snapshot
+            operations <- IORef.readIORef trace
+            let expected = [("create", target), ("list", target), ("sync", expectedParent)]
+                contains [] _ = True
+                contains _ [] = False
+                contains wanted@(x : xs) (y : ys) = if x == y then contains xs ys else contains wanted ys
+            check "retry verifies existing directory and syncs its parent" (contains expected operations)
+    namespaceScenario suPath FS.root
+    namespaceScenario unitPath suPath
+    (cleanupFS, _) <- Simulated.newSimulatedFS
+    Cell.install cleanupFS bound snapshot
+    cleanupArmed <- IORef.newIORef True
+    cleanupCalls <- IORef.newIORef []
+    let cleanupWrapper =
+            cleanupFS
+                { FS.removeDirectory = \path -> do
+                    IORef.modifyIORef' cleanupCalls (++ [path])
+                    FS.removeDirectory cleanupFS path
+                    fire <- IORef.readIORef cleanupArmed
+                    when fire $ IORef.writeIORef cleanupArmed False >> throwIO (barrierError suPath)
+                }
+    cleanupFailure <- try (Cell.remove cleanupWrapper bound (WSID 4) (WSID 4) True True) :: IO (Either FSException ())
+    check "remove succeeded before barrier failure" (bad cleanupFailure)
+    Cell.remove cleanupWrapper bound (WSID 4) (WSID 4) True True
+    calls <- IORef.readIORef cleanupCalls
+    check "missing unit removal retried through backend" (calls == [unitPath, unitPath])
+    (unlinkFS, _) <- Simulated.newSimulatedFS
+    Cell.install unlinkFS bound snapshot
+    unlinkArmed <- IORef.newIORef True
+    unlinkCalls <- IORef.newIORef []
+    let unlinkWrapper =
+            unlinkFS
+                { FS.removeFile = \path -> do
+                    IORef.modifyIORef' unlinkCalls (++ [path])
+                    FS.removeFile unlinkFS path
+                    fire <- IORef.readIORef unlinkArmed
+                    when fire $ IORef.writeIORef unlinkArmed False >> throwIO (barrierError unitPath)
+                }
+    unlinkFailure <- try (Cell.remove unlinkWrapper bound (WSID 4) (WSID 4) True True) :: IO (Either FSException ())
+    check "unlink succeeded before barrier failure" (bad unlinkFailure)
+    Cell.remove unlinkWrapper bound (WSID 4) (WSID 4) True True
+    unlinks <- IORef.readIORef unlinkCalls
+    check "missing file removal retried through backend" (unlinks == [statePath, statePath])
+    (deniedFS, _) <- Simulated.newSimulatedFS
+    let permissionFS = deniedFS {FS.createDirectory = \path -> throwIO (FSException "create" (Just path) PermissionDenied "injected")}
+    permissionResult <- try (Cell.install permissionFS bound snapshot) :: IO (Either FSException ())
+    check "permission failure is not absence" (case permissionResult of Left e -> FS.fsError e == PermissionDenied; _ -> False)
+    (notDirectoryFS, _) <- Simulated.newSimulatedFS
+    FS.withFile notDirectoryFS suPath FS.CreateNew (const (pure ()))
+    notDirectory <- try (Cell.install notDirectoryFS bound snapshot) :: IO (Either FSException ())
+    check "existing file is not accepted as a directory" (bad notDirectory)
+    (missingParentFS, _) <- Simulated.newSimulatedFS
+    syncCalls <- IORef.newIORef []
+    let missingParentWrapper = missingParentFS {FS.syncDirectory = \path -> IORef.modifyIORef' syncCalls (++ [path]) >> FS.syncDirectory missingParentFS path}
+    Cell.remove missingParentWrapper bound (WSID 4) (WSID 4) True True
+    missingSyncs <- IORef.readIORef syncCalls
+    check "missing parent retry synchronizes root" (missingSyncs == [FS.root])
     (walFS, _) <- Simulated.newSimulatedFS
     Metadata.createReclamation walFS
     let walPath = FS.root FS.</> either error id (FS.fileName "wal")
@@ -197,9 +332,27 @@ main = do
     walState <- case submitted of
         WAL.Submitted wsid -> right (Cell.commit wsid submitPlan ready)
         _ -> fail "Cell submission rejected unexpectedly"
-    entries <- WAL.withRange wal 12 (WSID 1) (WSID 2) pure
-    let frameContent entry = ByteString.take (ByteString.length (WAL.entryFrame entry) - 25) (ByteString.drop 21 (WAL.entryFrame entry))
-    check "actual framed WAL content" (map (Content.decode 12 (WSID 2) . frameContent) entries == [Right (Content.Data (ByteString.drop 1 (Cell.planContent submitPlan)))])
+    WAL.withRange wal 12 (WSID 1) (WSID 2) $ \entries -> case entries of
+        [entry] -> do
+            content <- right (WAL.entryContent entry)
+            decoded <- right (Content.decode (WAL.entrySUID entry) (WAL.entryWSID entry) content)
+            decodedChange <- case decoded of
+                Content.Data bodyBytes -> right (decodeValue (changeCodec codecs) bodyBytes)
+                _ -> fail "expected Cell DATA"
+            overlay <- right (Cell.runtime bound (Just (Just (WSID 1), cellValue 0 bytes)) (WSID 1) (WSID 2) Nothing [Data (WAL.entryWSID entry) decodedChange])
+            reconstructed <- right (Cell.restore bound Nothing False overlay)
+            check "actual WAL reconstruction pending" (Cell.readSnapshot reconstructed == Cell.ReadSnapshot (cellValue 0 bytes) && bad (Cell.prepareWrite 0 bytes reconstructed))
+            check "actual WAL reconstruction publication" (Cell.readSnapshot (Cell.publish (WSID 2) reconstructed) == Cell.ReadSnapshot (cellValue 1 bytes))
+            let frame = WAL.entryFrame entry
+                eofPrefix = ByteString.singleton 0x2e <> le 8 (2 :: Word64)
+                eofFrame = eofPrefix <> le 4 (CRC32C.crc32c eofPrefix)
+            check "WAL helper rejects truncated frame" (bad (WAL.entryContent entry {WAL.entryFrame = ByteString.take 10 frame}))
+            check "WAL helper rejects CRC corruption" (bad (WAL.entryContent entry {WAL.entryFrame = ByteString.init frame <> ByteString.singleton (ByteString.last frame + 1)}))
+            check "WAL helper rejects trailing bytes" (bad (WAL.entryContent entry {WAL.entryFrame = ByteString.snoc frame 0}))
+            check "WAL helper rejects EOF" (bad (WAL.entryContent entry {WAL.entryFrame = eofFrame}))
+            check "WAL helper rejects wrong WSID" (bad (WAL.entryContent entry {WAL.entryWSID = WSID 3}))
+            check "WAL helper rejects wrong SUID" (bad (WAL.entryContent entry {WAL.entrySUID = 13}))
+        _ -> fail "expected one protected Cell entry"
     secondPlan <- right (Cell.prepareWrite 1 bytes walState)
     hook <- STM.newTVarIO False
     rejected <- WAL.submit wal 12 (const (Cell.planContent secondPlan)) (const (STM.writeTVar hook True))

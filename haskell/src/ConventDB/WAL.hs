@@ -7,6 +7,8 @@ module ConventDB.WAL
     , defaultConfig
     , Status (..)
     , Queue.Entry (..)
+    , EntryDecodeError (..)
+    , entryContent
     , Queue.Lease
     , Queue.SubmitResult (..)
     , Recovery.RecoveredRecord (..)
@@ -48,6 +50,7 @@ import ConventDB.WAL.Recovery (RecoveredRecord)
 import ConventDB.WAL.Recovery qualified as Recovery
 import ConventDB.WSID (WSID)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
 import Data.Word (Word64)
 import Numeric.Natural (Natural)
@@ -79,6 +82,20 @@ data WAL = WAL
     }
 
 data Status = Reclaimed | Durable | Admitted | Unknown deriving (Eq, Show)
+
+{- | A retrieved frame is malformed, not an ordinary record, or disagrees
+with the metadata carried by its protected entry.
+-}
+data EntryDecodeError = InvalidEntryFrame | EntryMetadataMismatch deriving (Eq, Show)
+
+-- | Validate the entire frame and return its common storage content.
+entryContent :: Queue.Entry -> Either EntryDecodeError ByteString
+entryContent entry = case Codec.decodeRecord (Queue.entryFrame entry) of
+    Right (Codec.Ordinary wsid suid content, count)
+        | count /= ByteString.length (Queue.entryFrame entry) -> Left InvalidEntryFrame
+        | wsid /= Queue.entryWSID entry || suid /= Queue.entrySUID entry -> Left EntryMetadataMismatch
+        | otherwise -> Right content
+    _ -> Left InvalidEntryFrame
 
 {- | Startup discovery and cleanup precede replay, the global SU barrier, and
 forced metadata persistence. No worker starts until the caller starts it.
