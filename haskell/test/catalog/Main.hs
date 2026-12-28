@@ -104,6 +104,9 @@ main = do
     let plan = Catalog.prepareCreate 6 1 1 "" r2
     p <- right plan
     assert "builder deterministic" (Catalog.materialize (WSID 3) p == Catalog.materialize (WSID 3) p)
+    (built3, _, _) <- right (Catalog.materialize (WSID 3) p)
+    (built4, _, _) <- right (Catalog.materialize (WSID 4) p)
+    assert "builder uses candidate WSID" (built3 /= built4 && isLeft (Content.decode 6 (WSID 4) built3))
     assert "earlier root unchanged" (length (Catalog.enumerate (WSID 99) r1) == 1)
     assert "ordered enumeration" (map Page.descriptorSuid (Catalog.enumerate (WSID 2) r2) == [5, 17])
     dp <- right (Catalog.prepareDelete 17 r2)
@@ -132,6 +135,9 @@ main = do
     assert "stale cleanup after reuse" (isLeft (Catalog.enableReuse 100 (WSID 99) (Catalog.ReuseEvidence True (WSID 99) True) reused))
     (growth, r64, growthContent) <- create 1000 100 r63
     assert "growth" (Page.allocatedPages (Catalog.metaPage r64) == 3 && ByteString.length growth == 4105 + 4096)
+    wrongMeta <- right (Page.newMeta 4)
+    let badGrowth = replace 4105 (Page.metaBytes wrongMeta) growth
+    assert "growth META mismatch" (isLeft (Content.decode 1000 (WSID 100) badGrowth))
     (fs, control) <- Simulated.newSimulatedFS
     Store.initialize fs
     loaded <- Store.load fs
@@ -150,6 +156,12 @@ main = do
     Simulated.injectFault control "syncFile" 1 (Fail OtherIOError)
     result <- try (Store.writeLifecycle fs 17 (WSID 3) cd) :: IO (Either FS.FSException ())
     assert "sync failure propagated" (isLeft result)
+    Store.writeLifecycle fs 17 (WSID 3) cd
+    loadedTombstone <- Store.load fs
+    assert "reopen retains tombstone" (case Catalog.retainedLookup 17 loadedTombstone of Just d -> Page.descriptorState d == Page.Tombstone (WSID 3); _ -> False)
+    filledAfterReopen <- foldM (\r n -> do (_, next, _) <- create (200 + n) (200 + n) r; pure next) loadedTombstone [0 .. 60]
+    (_, afterReopenGrowth, _) <- create 500 500 filledAfterReopen
+    assert "reopen does not automatically enable reuse" (Page.allocatedPages (Catalog.metaPage afterReopenGrowth) == 3)
     let catalogPath = FS.root FS.</> either error id (FS.fileName "catalog") FS.</> either error id (FS.fileName "catalog.dat")
     FS.withFile fs catalogPath FS.ReadWrite $ \h -> FS.writeAt fs h (Offset 4096) (ByteString.replicate 4096 255)
     corrupted <- try (Store.load fs) :: IO (Either Store.CatalogError Catalog.Root)
