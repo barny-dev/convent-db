@@ -86,6 +86,7 @@ newLinuxFS base = do
             , FS.getFileSize = size
             , FS.setFileSize = truncateFile
             , FS.syncFile = sync
+            , FS.syncDirectory = syncDir absolute
             , FS.renameFile = move absolute False
             , FS.replaceFile = move absolute True
             , FS.removeFile = remove absolute False
@@ -98,6 +99,11 @@ path :: FilePath -> Path -> FilePath
 path base p = foldl (FilePath.</>) base (map FS.fileNameString (FS.pathComponents p))
 dirFlags :: Posix.IO.OpenFileFlags
 dirFlags = Posix.IO.defaultFileFlags {Posix.IO.directory = True, Posix.IO.cloexec = True}
+syncDir :: FilePath -> Path -> IO ()
+syncDir base p =
+    translate "syncDirectory" p $
+        bracket (Posix.IO.openFd (path base p) Posix.IO.ReadOnly dirFlags) Posix.IO.closeFd Posix.Unistd.fileSynchronise
+
 syncParent :: FilePath -> Path -> IO ()
 syncParent base p =
     bracket
