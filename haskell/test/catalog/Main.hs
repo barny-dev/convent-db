@@ -20,7 +20,7 @@ import ConventDB.Storage.Content (Content (Data))
 import ConventDB.Storage.Content qualified as Content
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
-import Data.Bits (shiftR, xor)
+import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.IORef qualified as IORef
@@ -192,7 +192,7 @@ main = do
     Metadata.createReclamation walFS
     let walPath = FS.root FS.</> either error id (FS.fileName "wal")
     FS.createDirectory walFS walPath
-    service <- WAL.start walFS walPath (WAL.defaultConfig {WAL.queueCapacity = 1}) (const (pure ())) (const (pure ()))
+    service <- WAL.start walFS walPath (WAL.defaultConfig {WAL.queueCapacity = 2}) (const (pure ())) (const (pure ()))
     let wal = Service.handle service
     hook <- STM.newTVarIO Nothing
     walPlan <- right (Catalog.prepareCreate 44 1 1 "abc" root)
@@ -203,6 +203,18 @@ main = do
     assert "WAL builder accepted" (submitted == WAL.Submitted (WSID 1))
     observed <- STM.readTVarIO hook
     assert "WAL success hook" (observed == Just (WSID 1))
+    (_, installed, _) <- right (Catalog.materialize (WSID 1) walPlan)
+    assert "install after acceptance" (isJust (Catalog.retainedLookup 44 installed))
+    deletePlan <- right (Catalog.prepareDelete 44 installed)
+    gate <- STM.newTVarIO False
+    let deleteBuilder w = case Catalog.materialize w deletePlan of
+            Right (frame, _, _) -> frame
+            Left err -> error err
+    deleteResult <- WAL.submit wal 44 deleteBuilder (const (STM.writeTVar gate True))
+    gateClosed <- STM.readTVarIO gate
+    assert "DELETE success hook closes gate" (deleteResult == WAL.Submitted (WSID 2) && gateClosed)
+    (_, deletedRoot, _) <- right (Catalog.materialize (WSID 2) deletePlan)
+    assert "DELETE installed after hook" (isNothing (Catalog.lookupVisible 44 (WSID 1) installed deletedRoot))
     growthPlan <- right (Catalog.prepareCreate 1000 1 1 "abc" r63)
     rejectedHook <- STM.newTVarIO False
     let growthBuilder w = case Catalog.materialize w growthPlan of
@@ -211,9 +223,6 @@ main = do
     rejected <- WAL.submit wal 1000 growthBuilder (const (STM.writeTVar rejectedHook True))
     rejectedCalled <- STM.readTVarIO rejectedHook
     assert "rejected growth preserves state and gate" (rejected == WAL.AtCapacity && not rejectedCalled && Page.allocatedPages (Catalog.metaPage r63) == 2)
-    (_, installed, _) <- right (Catalog.materialize (WSID 1) walPlan)
-    assert "install after acceptance" (isJust (Catalog.retainedLookup 44 installed))
     assert "DATA golden" (Content.encode (Data "xyz") == Right "\3xyz" && Content.decode 0 (WSID 0) "\3xyz" == Right (Data "xyz"))
     assert "unknown tag" (isLeft (Content.decode 0 (WSID 0) "\0"))
-    assert "checksum variation" (CRC32C.crc32c meta /= (CRC32C.crc32c meta `xor` 1))
     putStrLn "catalog tests passed"
