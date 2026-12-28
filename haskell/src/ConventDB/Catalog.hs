@@ -105,7 +105,10 @@ enumerate frontier root = foldr project [] (Map.keys (rootIndex root))
             _ -> rest
         _ -> rest
 
--- Current admitted state provides the immediate DELETE cutoff for old snapshots.
+{- | Pure root projection. The caller must also check the authoritative DELETE
+gate at the synchronization boundary: the success hook can close it before
+the new root is installed. Previously protected reads may complete.
+-}
 lookupVisible :: Word64 -> WSID -> Root -> Root -> Maybe Descriptor
 lookupVisible suid frontier snapshot current = do
     admitted <- retainedLookup suid current
@@ -155,7 +158,10 @@ prepareDelete suid root = do
         Active -> Right (DeletePlan root suid location)
         Tombstone _ -> Left "not found"
 
--- The same plan may be evaluated repeatedly. Install the returned root only after WAL acceptance.
+-- Serialize every root mutation, including enableReuse, from preparation through
+-- installation or discard. Never install a successor of a stale root. After a
+-- capacity wait discard the plan and prepare again against the latest root.
+-- The same plan may be evaluated repeatedly. Install only after WAL acceptance.
 materialize :: WSID -> Plan -> Either String (ByteString, Root, Content)
 materialize wsid plan = case plan of
     CreatePlan root suid typ version payload location@(pid, slot) grow -> do
@@ -163,7 +169,7 @@ materialize wsid plan = case plan of
         updated <- Page.putDescriptor slot (Descriptor suid typ version wsid Active) page
         meta <- if grow then Just <$> Page.newMeta (pid + 1) else Right Nothing
         let content = Create (CatalogCreate slot updated meta) payload
-        bytes <- Content.encode content
+        bytes <- Content.encode suid wsid content
         next <- install root location updated meta
         pure (bytes, next, content)
     DeletePlan root suid location@(pid, slot) -> do
@@ -171,7 +177,7 @@ materialize wsid plan = case plan of
         page <- maybe (Left "missing page") Right (Map.lookup pid (rootPages root))
         updated <- Page.putDescriptor slot (descriptor {descriptorState = Tombstone wsid}) page
         let content = Delete (CatalogDelete slot updated)
-        bytes <- Content.encode content
+        bytes <- Content.encode suid wsid content
         next <- install root location updated Nothing
         pure (bytes, next, content)
 

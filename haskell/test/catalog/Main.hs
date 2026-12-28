@@ -73,22 +73,39 @@ main = do
     assert "zero type rejected" (isLeft (Page.decodeDescriptorPage 1 badType))
     assert "slot reserve rejected" (isLeft (Page.decodeDescriptorPage 1 badReserve))
     assert "unknown state rejected" (isLeft (Page.decodeDescriptorPage 1 badState))
+    assert "zero creation rejected" (isLeft (Page.decodeDescriptorPage 1 (sealPage (replace 80 (le64 0) createdPage))))
+    assert "active deletion rejected" (isLeft (Page.decodeDescriptorPage 1 (sealPage (replace 88 (le64 2) createdPage))))
     assert "bad placement" (isLeft (Page.decodeDescriptorPage 2 createdPage))
     let badFree = sealPage (replace 64 "\1" expectedPage)
         changedMeta = replace 20 "\1" expectedMeta
         validCrcBadMeta = replace 4092 (le32 (CRC32C.crc32c (ByteString.take 4092 changedMeta))) changedMeta
     assert "FREE must be zero" (isLeft (Page.decodeDescriptorPage 1 badFree))
+    let badCount = replace 8 (le64 maxBound) expectedMeta
+        badCountCrc = replace 4092 (le32 (CRC32C.crc32c (ByteString.take 4092 badCount))) badCount
+    assert "impossible page count" (isLeft (Page.decodeMeta badCountCrc))
     assert "META reserved bytes" (isLeft (Page.decodeMeta validCrcBadMeta))
     assert "META checksum" (isLeft (Page.decodeMeta (replace 100 "\1" expectedMeta)))
     assert "CREATE size" (ByteString.length first == 4105)
     emptyPlan <- right (Catalog.prepareCreate 18 1 1 "" root)
     (emptyBytes, _, emptyContent) <- right (Catalog.materialize (WSID 1) emptyPlan)
+    assert "empty CREATE exact fixture" (emptyBytes == "\1\0" <> sealPage (replace 64 (le64 18 <> le32 1 <> le32 1 <> le64 1 <> le64 0 <> "\1" <> ByteString.replicate 31 0) expectedPage) <> le32 0)
     assert "empty CREATE" (ByteString.length emptyBytes == 4102 && Content.decode 18 (WSID 1) emptyBytes == Right emptyContent)
     assert "CREATE tag" (ByteString.take 2 first == "\1\0")
     assert "CREATE roundtrip" (Content.decode 17 (WSID 1) first == Right c1)
     page1 <- case Catalog.pages r1 of
         [page] -> pure page
         _ -> error "expected one descriptor page"
+    emptyPage <- right (Page.newDescriptorPage 1)
+    let freeCreate = Content.Create (Content.CatalogCreate 0 emptyPage Nothing) ""
+        activeDelete = Content.Delete (Content.CatalogDelete 0 page1)
+    assert "encode FREE rejected" (isLeft (Content.encode 17 (WSID 1) freeCreate))
+    assert "encode ACTIVE delete rejected" (isLeft (Content.encode 17 (WSID 1) activeDelete))
+    assert "encode create wrong SUID" (isLeft (Content.encode 18 (WSID 1) c1))
+    assert "encode create wrong WSID" (isLeft (Content.encode 17 (WSID 2) c1))
+    assert "encode negative slot" (isLeft (Content.encode 17 (WSID 1) (Content.Create (Content.CatalogCreate (-1) page1 Nothing) "")))
+    assert "encode large slot" (isLeft (Content.encode 17 (WSID 1) (Content.Create (Content.CatalogCreate 63 page1 Nothing) "")))
+    assert "encode create fixture" (Content.encode 17 (WSID 1) c1 == Right first)
+    assert "maximum declared payload bounded" (isLeft (Content.decode 17 (WSID 1) (replace 4098 (le32 maxBound) first)))
     let descriptor = Catalog.retainedLookup 17 r1
     case descriptor of
         Nothing -> error "missing fixture"
@@ -115,6 +132,16 @@ main = do
         secondDescriptor = le64 5 <> le32 1 <> le32 1 <> le64 2 <> le64 0 <> "\1" <> ByteString.replicate 31 0
         deletedPage = sealPage (replace 128 secondDescriptor (replace 64 descriptorTombstone expectedPage))
     assert "independent DELETE fixture" (deleted == "\2\0" <> deletedPage)
+    tombPage <- case Catalog.pages r3 of
+        [page] -> pure page
+        _ -> error "expected tombstone page"
+    let tombCreate = Content.Create (Content.CatalogCreate 0 tombPage Nothing) ""
+    assert "CREATE tombstone rejected" (isLeft (Content.encode 17 (WSID 1) tombCreate))
+    assert "DELETE wrong SUID rejected" (isLeft (Content.encode 18 (WSID 3) cd))
+    assert "DELETE wrong WSID rejected" (isLeft (Content.encode 17 (WSID 4) cd))
+    assert "encode delete fixture" (Content.encode 17 (WSID 3) cd == Right deleted)
+    assert "tombstone invalid order" (isLeft (Page.decodeDescriptorPage 1 (sealPage (replace 88 (le64 1) deletedPage))))
+    assert "DELETE trailing byte" (isLeft (Content.decode 17 (WSID 3) (deleted <> "x")))
     assert "DELETE size" (ByteString.length deleted == 4098)
     assert "DELETE roundtrip" (Content.decode 17 (WSID 3) deleted == Right cd)
     assert "immediate cutoff" (isNothing (Catalog.lookupVisible 17 (WSID 2) r2 r3))
@@ -124,6 +151,9 @@ main = do
     assert "reuse rejected below P" (isLeft (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 2) True) r3))
     assert "reuse rejected without cleanup" (isLeft (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 3) False) r3))
     reusable <- right (Catalog.enableReuse 17 (WSID 3) (Catalog.ReuseEvidence True (WSID 3) True) r3)
+    (_, afterOther, _) <- create 42 4 reusable
+    assert "serialized mutation retains reuse and other creation" (isJust (Catalog.retainedLookup 42 afterOther) && isJust (Catalog.retainedLookup 17 afterOther))
+    assert "failed cleanup preserves snapshot" (isLeft (Catalog.enableReuse 17 (WSID 4) (Catalog.ReuseEvidence True (WSID 4) True) afterOther) && isJust (Catalog.retainedLookup 42 afterOther))
     assert "stale cleanup" (isLeft (Catalog.enableReuse 17 (WSID 4) (Catalog.ReuseEvidence True (WSID 4) True) reusable))
     r63 <- foldM (\r n -> do (_, next, _) <- create (100 + n) (10 + n) r; pure next) root [0 .. 62]
     deleteFull <- right (Catalog.prepareDelete 100 r63)
@@ -132,24 +162,46 @@ main = do
     (_, reused, _) <- create 999 100 fullReusable
     assert "reuse avoids growth" (Page.allocatedPages (Catalog.metaPage reused) == 2 && isNothing (Catalog.retainedLookup 100 reused))
     assert "new identity in reused slot" (isJust (Catalog.retainedLookup 999 reused))
+    otherDelete <- right (Catalog.prepareDelete 101 fullDeleted)
+    (_, fullOther, _) <- right (Catalog.materialize (WSID 100) otherDelete)
+    fullOtherReusable <- right (Catalog.enableReuse 100 (WSID 99) (Catalog.ReuseEvidence True (WSID 99) True) fullOther)
+    (_, reusedAfterOther, _) <- create 997 101 fullOtherReusable
+    assert "serialized cleanup and lifecycle retain both changes" (case Catalog.retainedLookup 101 reusedAfterOther of Just retained -> Page.descriptorState retained == Page.Tombstone (WSID 100); _ -> False)
+    assert "reuse preserves new identity" (isJust (Catalog.retainedLookup 997 reusedAfterOther) && isNothing (Catalog.retainedLookup 100 reusedAfterOther))
     assert "stale cleanup after reuse" (isLeft (Catalog.enableReuse 100 (WSID 99) (Catalog.ReuseEvidence True (WSID 99) True) reused))
     (growth, r64, growthContent) <- create 1000 100 r63
     assert "growth" (Page.allocatedPages (Catalog.metaPage r64) == 3 && ByteString.length growth == 4105 + 4096)
     wrongMeta <- right (Page.newMeta 4)
     let badGrowth = replace 4105 (Page.metaBytes wrongMeta) growth
+    case growthContent of
+        Content.Create (Content.CatalogCreate slot pg _) payload ->
+            assert "encode growth META mismatch" (isLeft (Content.encode 1000 (WSID 100) (Content.Create (Content.CatalogCreate slot pg (Just wrongMeta)) payload)))
+        _ -> error "expected growth CREATE"
     assert "growth META mismatch" (isLeft (Content.decode 1000 (WSID 100) badGrowth))
+    let opaqueCodecs = Content.StorageCodecs (Content.Codec id Right) (Content.Codec id Right)
+    case Content.decode 1000 (WSID 100) growth of
+        Right (Content.Create _ body) -> assert "typed create receives only payload" (Content.decodeTypedCreate opaqueCodecs body == Right "abc")
+        _ -> error "expected decoded growth CREATE"
+    case Content.decode 0 (WSID 0) "\3xyz" of
+        Right (Content.Data body) -> assert "typed data receives only body" (Content.decodeTypedData opaqueCodecs body == Right "xyz")
+        _ -> error "expected decoded DATA"
     (fs, control) <- Simulated.newSimulatedFS
     Store.initialize fs
     loaded <- Store.load fs
     assert "initialized" (loaded == root)
-    trace <- IORef.newIORef ([] :: [String])
-    let traced = fs {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' trace (++ ["write " ++ show offset]) >> FS.writeAt fs h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' trace (++ ["sync"]) >> FS.syncFile fs h}
+    trace <- IORef.newIORef ([] :: [(Word64, ByteString)])
+    operationsTrace <- IORef.newIORef ([] :: [String])
+    let traced = fs {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' operationsTrace (++ ["write " ++ show offset]) >> IORef.modifyIORef' trace (++ [(offset, bytes)]) >> FS.writeAt fs h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' operationsTrace (++ ["sync"]) >> FS.syncFile fs h}
+    invalidLifecycle <- try (Store.writeLifecycle traced 17 (WSID 1) freeCreate) :: IO (Either Store.CatalogError ())
+    assert "invalid record rejected" (isLeft invalidLifecycle)
     badIdentity <- try (Store.writeLifecycle traced 18 (WSID 1) c1) :: IO (Either Store.CatalogError ())
     beforeWrites <- IORef.readIORef trace
     assert "reject invalid lifecycle before writing" (isLeft badIdentity && null beforeWrites)
     Store.writeLifecycle traced 17 (WSID 1) c1
     Store.writeLifecycle traced 5 (WSID 2) c2
-    operations <- IORef.readIORef trace
+    writes <- IORef.readIORef trace
+    assert "exact retained page writes" (map snd writes == [ByteString.take 4096 (ByteString.drop 2 first), ByteString.take 4096 (ByteString.drop 2 _second)])
+    operations <- IORef.readIORef operationsTrace
     assert "ordered page writes" (operations == ["write 4096", "sync", "write 4096", "sync"])
     loaded2 <- Store.load fs
     assert "reopen" (Catalog.enumerate (WSID 2) loaded2 == Catalog.enumerate (WSID 2) r2)
@@ -185,10 +237,13 @@ main = do
         FS.writeAt growthFS h (Offset 0) (ByteString.replicate 4096 255)
         FS.writeAt growthFS h (Offset 8192) (ByteString.replicate 4096 255)
     growthTrace <- IORef.newIORef ([] :: [String])
-    let tracedGrowth = growthFS {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' growthTrace (++ ["write " ++ show offset]) >> FS.writeAt growthFS h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' growthTrace (++ ["sync"]) >> FS.syncFile growthFS h}
+    growthWrites <- IORef.newIORef ([] :: [(Word64, ByteString)])
+    let tracedGrowth = growthFS {FS.writeAt = \h (Offset offset) bytes -> IORef.modifyIORef' growthTrace (++ ["write " ++ show offset]) >> IORef.modifyIORef' growthWrites (++ [(offset, bytes)]) >> FS.writeAt growthFS h (Offset offset) bytes, FS.syncFile = \h -> IORef.modifyIORef' growthTrace (++ ["sync"]) >> FS.syncFile growthFS h}
     Store.writeLifecycle tracedGrowth 1000 (WSID 100) growthContent
     growthOperations <- IORef.readIORef growthTrace
     assert "growth ordering" (growthOperations == ["write 8192", "write 0", "sync"])
+    writtenGrowth <- IORef.readIORef growthWrites
+    assert "exact growth bytes" (writtenGrowth == [(8192, ByteString.take 4096 (ByteString.drop 2 growth)), (0, ByteString.drop 4105 growth)])
     recoveredGrowth <- Store.load growthFS
     assert "growth replay repairs META and descriptor" (Catalog.enumerate (WSID 100) recoveredGrowth == Catalog.enumerate (WSID 100) r64)
     directory <- Directory.getTemporaryDirectory
@@ -204,29 +259,53 @@ main = do
     Metadata.createReclamation walFS
     let walPath = FS.root FS.</> either error id (FS.fileName "wal")
     FS.createDirectory walFS walPath
-    service <- WAL.start walFS walPath (WAL.defaultConfig {WAL.queueCapacity = 2}) (const (pure ())) (const (pure ()))
+    service <- WAL.start walFS walPath (WAL.defaultConfig {WAL.queueCapacity = 3}) (const (pure ())) (const (pure ()))
     let wal = Service.handle service
     hook <- STM.newTVarIO Nothing
-    walPlan <- right (Catalog.prepareCreate 44 1 1 "abc" root)
+    walPlan <- right (Catalog.prepareCreate 17 1 1 "abc" root)
     let builder w = case Catalog.materialize w walPlan of
             Right (frame, _, _) -> frame
             Left err -> error err
-    submitted <- WAL.submit wal 44 builder (STM.writeTVar hook . Just)
+    submitted <- WAL.submit wal 17 builder (STM.writeTVar hook . Just)
     assert "WAL builder accepted" (submitted == WAL.Submitted (WSID 1))
     observed <- STM.readTVarIO hook
     assert "WAL success hook" (observed == Just (WSID 1))
     (_, installed, _) <- right (Catalog.materialize (WSID 1) walPlan)
-    assert "install after acceptance" (isJust (Catalog.retainedLookup 44 installed))
-    deletePlan <- right (Catalog.prepareDelete 44 installed)
+    assert "install after acceptance" (isJust (Catalog.retainedLookup 17 installed))
+    secondPlan <- right (Catalog.prepareCreate 5 1 1 "abc" installed)
+    let secondBuilder w = case Catalog.materialize w secondPlan of
+            Right (frame, _, _) -> frame
+            Left err -> error err
+    secondResult <- WAL.submit wal 5 secondBuilder (const (pure ()))
+    assert "second WAL admission" (secondResult == WAL.Submitted (WSID 2))
+    (firstBytes, _, firstContent) <- right (Catalog.materialize (WSID 1) walPlan)
+    (secondBytes, installed2, secondContent) <- right (Catalog.materialize (WSID 2) secondPlan)
+    firstEntries <- WAL.withRange wal 17 (WSID 0) (WSID 2) pure
+    secondEntries <- WAL.withRange wal 5 (WSID 0) (WSID 2) pure
+    let contentOf entry = ByteString.take (ByteString.length (WAL.entryFrame entry) - 25) (ByteString.drop 21 (WAL.entryFrame entry))
+    assert "retained WAL bytes equal ordered store images" (firstBytes == first && secondBytes == _second)
+    assert "first actual WAL content" (map contentOf firstEntries == [firstBytes])
+    assert "second actual WAL content" (map contentOf secondEntries == [secondBytes])
+    assert "first WAL decoded image" (map (Content.decode 17 (WSID 1) . contentOf) firstEntries == [Right firstContent])
+    assert "second WAL decoded image" (map (Content.decode 5 (WSID 2) . contentOf) secondEntries == [Right secondContent])
+    case (firstContent, secondContent) of
+        (Content.Create (Content.CatalogCreate _ firstPage _) _, Content.Create (Content.CatalogCreate _ secondPage _) _) -> do
+            assert "first retained image contains first only" (map (fmap Page.descriptorSuid) (take 2 (Page.descriptors firstPage)) == [Just 17, Nothing])
+            assert "second retained image contains both" (map (fmap Page.descriptorSuid) (take 2 (Page.descriptors secondPage)) == [Just 17, Just 5])
+        _ -> error "expected admitted CREATE records"
+    assert "first root remains unchanged" (isNothing (Catalog.retainedLookup 5 installed) && isJust (Catalog.retainedLookup 17 installed2) && isJust (Catalog.retainedLookup 5 installed2))
+    deletePlan <- right (Catalog.prepareDelete 17 installed2)
     gate <- STM.newTVarIO False
     let deleteBuilder w = case Catalog.materialize w deletePlan of
             Right (frame, _, _) -> frame
             Left err -> error err
-    deleteResult <- WAL.submit wal 44 deleteBuilder (const (STM.writeTVar gate True))
+    deleteResult <- WAL.submit wal 17 deleteBuilder (const (STM.writeTVar gate True))
     gateClosed <- STM.readTVarIO gate
-    assert "DELETE success hook closes gate" (deleteResult == WAL.Submitted (WSID 2) && gateClosed)
-    (_, deletedRoot, _) <- right (Catalog.materialize (WSID 2) deletePlan)
-    assert "DELETE installed after hook" (isNothing (Catalog.lookupVisible 44 (WSID 1) installed deletedRoot))
+    assert "DELETE success hook closes gate" (deleteResult == WAL.Submitted (WSID 3) && gateClosed)
+    let gatedLookup closed = if closed then Nothing else Catalog.lookupVisible 17 (WSID 2) installed2 installed2
+    assert "closed gate hides old root before install" (isNothing (gatedLookup gateClosed) && isJust (Catalog.lookupVisible 17 (WSID 2) installed2 installed2))
+    (_, deletedRoot, _) <- right (Catalog.materialize (WSID 3) deletePlan)
+    assert "DELETE installed after hook" (isNothing (Catalog.lookupVisible 17 (WSID 2) installed2 deletedRoot))
     growthPlan <- right (Catalog.prepareCreate 1000 1 1 "abc" r63)
     rejectedHook <- STM.newTVarIO False
     let growthBuilder w = case Catalog.materialize w growthPlan of
@@ -234,7 +313,18 @@ main = do
             Left err -> error err
     rejected <- WAL.submit wal 1000 growthBuilder (const (STM.writeTVar rejectedHook True))
     rejectedCalled <- STM.readTVarIO rejectedHook
+    invalidHook <- STM.newTVarIO False
+    let rejectedPreparation = Catalog.prepareCreate 17 1 1 "duplicate" installed2
+    case rejectedPreparation of
+        Left _ -> pure ()
+        Right invalidPlan -> do
+            _ <- WAL.submit wal 17 (either error (\(bytes, _, _) -> bytes) . (`Catalog.materialize` invalidPlan)) (const (STM.writeTVar invalidHook True))
+            pure ()
+    invalidCalled <- STM.readTVarIO invalidHook
+    assert "invalid admission rejected before success hook" (isLeft rejectedPreparation && not invalidCalled && isJust (Catalog.retainedLookup 17 installed2))
+    rejectedEntries <- WAL.withRange wal 1000 (WSID 0) (WSID 3) pure
+    assert "rejected growth has no WAL entry" (null rejectedEntries)
     assert "rejected growth preserves state and gate" (rejected == WAL.AtCapacity && not rejectedCalled && Page.allocatedPages (Catalog.metaPage r63) == 2)
-    assert "DATA golden" (Content.encode (Data "xyz") == Right "\3xyz" && Content.decode 0 (WSID 0) "\3xyz" == Right (Data "xyz"))
+    assert "DATA golden" (Content.encode 0 (WSID 0) (Data "xyz") == Right "\3xyz" && Content.decode 0 (WSID 0) "\3xyz" == Right (Data "xyz"))
     assert "unknown tag" (isLeft (Content.decode 0 (WSID 0) "\0"))
     putStrLn "catalog tests passed"

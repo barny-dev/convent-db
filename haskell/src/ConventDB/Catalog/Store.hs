@@ -59,9 +59,8 @@ load fs = FS.withFile fs path ReadOnly $ \handle -> do
 -- completes only the catalog effect; unit durability remains the caller's duty.
 writeLifecycle :: FS f -> Word64 -> WSID -> Content -> IO ()
 writeLifecycle fs suid wsid content = do
-    encoded <- validate (Content.encode content)
-    checked <- validate (Content.decode suid wsid encoded)
-    (page, meta) <- case checked of
+    _ <- validate (Content.encode suid wsid content)
+    (page, meta) <- case content of
         Create (CatalogCreate _ p m) _ -> pure (p, m)
         Delete (CatalogDelete _ p) -> pure (p, Nothing)
         Data _ -> throwIO (CatalogError "DATA has no catalog effect")

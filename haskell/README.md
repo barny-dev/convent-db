@@ -39,12 +39,20 @@ loads the recovered extent and persists individual lifecycle images. The caller
 must serialize catalog admission turns, validate type-owned payloads, and provide
 globally fresh SUIDs. A successful WAL submission closes the DELETE gate in its
 success hook; the caller then installs the materialized root before releasing the
-turn. Discard a plan on rejection. Candidate WSIDs supplied by WAL must follow all
+turn. Serialize all root mutations, including applying reuse eligibility, with
+preparation through installation or discard; never install a successor based on a
+stale root. Cleanup evidence may arrive asynchronously, but apply it to the latest
+root under this same protocol. Discard and revalidate a plan after a capacity wait.
+Discard a plan on rejection. Candidate WSIDs supplied by WAL must follow all
 previous admissions. Protect the handoff from asynchronous cancellation.
 
 The caller supplies a publication frontier that already accounts for WAL
 durability, lifecycle order and storage-unit readiness, and must consult the
-current deletion gate for ordinary access. Reuse evidence represents a durable
+authoritative deletion gate at the synchronization boundary for ordinary access.
+`lookupVisible` only filters roots: during the interval after the DELETE hook
+closes the gate and before root installation it cannot enforce the cutoff alone.
+Earlier protected reads may complete, but new lookups and handle access are rejected.
+Enumeration waits for the ordered publication frontier. Reuse evidence represents a durable
 tombstone, persisted reclamation covering its DELETE, and completed exclusive,
 durable removal for that exact identity. Recovery must replay lifecycle images in
 WSID order before loading and binding the recovered catalog. File jobs must be
