@@ -322,8 +322,10 @@ main = do
             pure ()
     invalidCalled <- STM.readTVarIO invalidHook
     assert "invalid admission rejected before success hook" (isLeft rejectedPreparation && not invalidCalled && isJust (Catalog.retainedLookup 17 installed2))
-    rejectedEntries <- WAL.withRange wal 1000 (WSID 0) (WSID 3) pure
+    rejectedEntries <- WAL.withRange wal 1000 (WSID 0) (WSID 4) pure
+    rejectedStatus <- STM.atomically (WAL.status wal (WSID 4))
     assert "rejected growth has no WAL entry" (null rejectedEntries)
+    assert "rejected growth does not assign WSID" (rejectedStatus == WAL.Unknown)
     assert "rejected growth preserves state and gate" (rejected == WAL.AtCapacity && not rejectedCalled && Page.allocatedPages (Catalog.metaPage r63) == 2)
     assert "DATA golden" (Content.encode 0 (WSID 0) (Data "xyz") == Right "\3xyz" && Content.decode 0 (WSID 0) "\3xyz" == Right (Data "xyz"))
     assert "unknown tag" (isLeft (Content.decode 0 (WSID 0) "\0"))
