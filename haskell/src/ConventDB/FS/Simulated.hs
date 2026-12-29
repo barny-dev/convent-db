@@ -77,6 +77,7 @@ newSimulatedFS = do
             (getSize state)
             (setSize state)
             (sync state)
+            (syncDir state)
             (rename state False)
             (rename state True)
             (remove state)
@@ -194,6 +195,11 @@ remove state p = call state "removeFile" (Just p) $ \s -> do
     requireParent "removeFile" p s
     when (Set.member p (directories s)) (Left (err "removeFile" (Just p) InvalidArgument "is a directory"))
     Right (s {names = Map.delete p (names s)}, ())
+syncDir :: MVar State -> Path -> IO ()
+syncDir state p = call state "syncDirectory" (Just p) $ \s -> do
+    unless (Set.member p (directories s)) (Left (err "syncDirectory" (Just p) NotFound "directory missing"))
+    Right (s, ())
+
 listing :: MVar State -> Path -> IO [FileName]
 listing state p = call state "listDirectory" (Just p) $ \s -> do
     unless (Set.member p (directories s)) (Left (err "listDirectory" (Just p) NotFound "directory missing"))

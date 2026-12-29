@@ -59,3 +59,45 @@ WSID order before loading and binding the recovered catalog. File jobs must be
 WAL-durable and serialized in WSID order; their sync covers catalog effects only.
 Unit initialization, deletion, read durability, scheduling and the startup
 barrier are integration responsibilities and are not implemented here.
+
+### Cell component
+
+`ConventDB.Cell.Codec` binds a validated Cell descriptor to the database identity
+and owns the v1 CREATE, DATA and state-file encodings. `Cell.State` models the
+admission and publication turn; `Cell.Store` performs complete-file I/O; and
+`Cell.Recovery` provides separate startup redo and runtime reconstruction.
+
+The caller serializes each Cell's admission, deletion, publication and file jobs.
+Prepare a write before WAL submission, discard it if submission is rejected or
+must wait, and commit its assigned WSID before releasing that admission turn. `planContent`
+returns complete common DATA content, ready for the WAL builder.
+Protect a successful submission and state installation from asynchronous
+cancellation. The supplied publication boundary must include WAL durability and
+catalog CREATE readiness. Keep the deletion gate shared with the catalog: closing
+it prevents new access but does not discard earlier pending or file work. Preserve
+owned read snapshots held before deletion.
+
+File installation is serialized by the caller using `selectInstall` and
+`completeInstall`. On required persistence failure or an uncertain outcome, the
+supervisor must stop database execution: do not report progress, accept new
+ordinary work, or turn admitted work into a rejection. `failInstall` only clears
+bookkeeping for safely aborted jobs or isolated test/recovery bookkeeping; it
+does not authorize live retry. Namespace retries remain available after restart.
+A selected WSID is not reportable until the caller confirms catalog CREATE
+persistence. Startup recovery instead folds every captured input, installs the
+final state without ordinary receipts, and participates in the whole-span
+barrier. Before runtime reconstruction the caller pauses admission and obtains
+protected decoded inputs through the retained last admission handle. Finish or
+abort any in-flight file job before restoring the state, and retain the last
+completed file WSID and catalog CREATE completion for `restore`. A
+`WAL.Entry.entryFrame` contains framed bytes, not a Cell DATA body: decode the
+frame using `WAL.entryContent`, then decode common content and the Cell body.
+Keep reads blocked during lost-state restoration until required eligible
+publication has caught up through the previously available state. Preserve any
+admitted deletion cutoff across reconstruction. Reclamation, exclusive removal,
+lifecycle routing, the worker scheduler and the startup coordinator remain the
+caller's responsibilities.
+
+The filesystem interface exposes `syncDirectory` for retrying a namespace barrier
+when a directory was created but its original parent synchronization failed.
+The simulated backend models that as an operation boundary, not a torn write.

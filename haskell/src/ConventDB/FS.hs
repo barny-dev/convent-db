@@ -89,6 +89,7 @@ data FS f = FS
     , getFileSize :: f -> IO Size
     , setFileSize :: f -> Size -> IO ()
     , syncFile :: f -> IO ()
+    , syncDirectory :: Path -> IO ()
     , renameFile :: Path -> Path -> IO ()
     , replaceFile :: Path -> Path -> IO ()
     , removeFile :: Path -> IO ()
