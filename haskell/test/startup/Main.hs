@@ -212,7 +212,7 @@ testRepeatedCrashes = do
     (fs, control) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
-    forM_ [(3, False, WSID 0), (5, False, WSID 0), (7, True, WSID 0), (7, False, WSID 3)] $ \(n, before, expected) -> do
+    forM_ [(4, False, WSID 0), (5, False, WSID 0), (7, True, WSID 0), (7, False, WSID 3)] $ \(n, before, expected) -> do
         let fault = if before then Simulated.CrashBefore Simulated.PowerLoss else Simulated.CrashAfter Simulated.PowerLoss
         Simulated.injectFault control "syncFile" n fault
         failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
