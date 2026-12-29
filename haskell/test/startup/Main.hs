@@ -2,15 +2,16 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, killThread)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
-import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try)
+import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM_, forM_, unless, when)
 import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.Catalog qualified as Catalog
 import ConventDB.Catalog.Page (Descriptor (descriptorState), SlotState (Tombstone))
 import ConventDB.Catalog.Page qualified as Page
+import ConventDB.Catalog.Store qualified as CatalogStore
 import ConventDB.Cell qualified as Cell
 import ConventDB.FS qualified as FS
 import ConventDB.FS.Linux qualified as Linux
@@ -49,35 +50,42 @@ identity = pure (ByteString.pack [0 .. 15])
 startWorkers :: Service.Service WAL.WAL -> IO [(ThreadId, MVar.MVar (Either SomeException ()))]
 startWorkers service = startWorkersWith (Service.workers service) (pure ())
 
-startWorkersWith :: [Service.Worker] -> IO () -> IO [(ThreadId, MVar.MVar (Either SomeException ()))]
+type Workers = [(ThreadId, MVar.MVar (Either SomeException ()))]
+
+-- All workers used here are cooperative: cancellation must finish before the
+-- enclosing simulated filesystem and its lock can be handed to another run.
+cancelWorkers :: Workers -> IO ()
+cancelWorkers workers = uninterruptibleMask_ $ do
+    mapM_ (killThread . fst) workers
+    mapM_ (MVar.readMVar . snd) workers
+
+startWorkersWith :: [Service.Worker] -> IO () -> IO Workers
 startWorkersWith actions afterLaunch = mask $ \restore -> do
     started <- IORef.newIORef []
     let launch worker = do
             done <- MVar.newEmptyMVar
-            thread <- forkFinally (restore (Service.runWorker worker)) (MVar.putMVar done)
+            thread <- forkIOWithUnmask $ \unmask -> do
+                result <- try (unmask (Service.runWorker worker))
+                MVar.putMVar done result
             IORef.modifyIORef' started ((thread, done) :)
             restore afterLaunch
-        cancel = do
-            workers <- IORef.readIORef started
-            mapM_ (killThread . fst) workers
-            mapM_ (MVar.readMVar . snd) workers
+        cancel = IORef.readIORef started >>= cancelWorkers
     mapM_ launch actions `onException` cancel
     IORef.readIORef started
 
-stopWorkers :: (WAL.WAL, [(ThreadId, MVar.MVar (Either SomeException ()))]) -> IO ()
-stopWorkers (wal, workers) = do
-    stopped <- try (Timeout.timeout 5000000 ((STM.atomically (WAL.requestStop wal) >> STM.atomically (WAL.awaitStopped wal)))) :: IO (Either SomeException (Maybe ()))
-    case stopped of
-        Right (Just ()) -> pure ()
-        _ -> mapM_ (killThread . fst) workers
-    joined <- Timeout.timeout 5000000 (mapM (MVar.readMVar . snd) workers)
-    when (isNothing joined) $ do
-        mapM_ (killThread . fst) workers
-        mapM_ (MVar.readMVar . snd) workers
-    case stopped of
-        Left e -> throwIO e
-        Right Nothing -> fail "workers did not stop"
-        Right (Just ()) -> check "workers stopped and joined" (maybe False (all (either (const False) (const True))) joined)
+stopWorkersWith :: IO () -> Workers -> IO ()
+stopWorkersWith stop workers = mask $ \restore -> do
+    outcome <- try $ restore $ do
+        stopped <- Timeout.timeout 5000000 stop
+        when (isNothing stopped) (fail "workers did not stop")
+        joined <- Timeout.timeout 5000000 (mapM (MVar.readMVar . snd) workers)
+        check "workers stopped and joined" (maybe False (all (either (const False) (const True))) joined)
+    case outcome of
+        Left e -> cancelWorkers workers >> throwIO (e :: SomeException)
+        Right () -> pure ()
+
+stopWorkers :: (WAL.WAL, Workers) -> IO ()
+stopWorkers (wal, workers) = stopWorkersWith (STM.atomically (WAL.requestStop wal) >> STM.atomically (WAL.awaitStopped wal)) workers
 
 history :: FS.FS f -> Catalog.Root -> IO ()
 history fs initial = FS.withExclusiveLock fs (FS.root FS.</> either error id (FS.fileName "db.lock")) $ \_ -> do
@@ -135,6 +143,8 @@ main = do
     testBarrier
     testCancelledStartup
     testPartialWorkerStartup
+    testWorkerJoinCancellation
+    testUncertainForce
     testRepeatedCrashes
     testMalformed
     testCreationMismatch
@@ -180,8 +190,9 @@ testDamagedCatalog = do
     FS.withFile fs path FS.ReadWrite $ \f -> do
         FS.writeAt fs f (FS.Offset 4096) "bad"
         FS.syncFile fs f
-    result <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
-    check "empty replay validates untouched catalog" (either (const True) (const False) result)
+    result <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either CatalogStore.CatalogError Startup.Summary)
+    scan <- Metadata.inspectReclamation fs
+    check "empty replay validates untouched catalog" (case result of Left (CatalogStore.CatalogError "bad descriptor checksum") -> Metadata.scanCovered scan == WSID 0; _ -> False)
 
 testFailures :: IO ()
 testFailures = forM_ [3, 5, 6, 7] $ \failure -> do
@@ -207,16 +218,72 @@ testFailures = forM_ [3, 5, 6, 7] $ \failure -> do
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "retry finishes whole span" (Startup.persisted recovered == WSID 3)
 
+data CrashPhase = CatalogSecond | CellA | Force deriving (Eq)
+
+crashAtPhase :: FS.FS Simulated.SimFile -> Simulated.SimControl -> CrashPhase -> Bool -> Simulated.CrashKind -> IO (FS.FS Simulated.SimFile, IORef.IORef Int)
+crashAtPhase fs control phase before kind = do
+    paths <- IORef.newIORef []
+    catalogSyncs <- IORef.newIORef (0 :: Int)
+    forceWritten <- IORef.newIORef False
+    hits <- IORef.newIORef (0 :: Int)
+    let path parts = foldl (FS.</>) FS.root (map (either error id . FS.fileName) parts)
+        catalog = path ["catalog", "catalog.dat"]
+        cellA = path ["su", "000000000000000a", "state.dat"]
+        metadata = path ["reclamation.dat"]
+        crashing =
+            fs
+                { FS.openFile = \name mode -> do
+                    file <- FS.openFile fs name mode
+                    IORef.modifyIORef' paths ((file, name) :)
+                    pure file
+                , FS.closeFile = \file -> do
+                    IORef.modifyIORef' paths (filter ((/= file) . fst))
+                    FS.closeFile fs file
+                , FS.writeAt = \file offset bytes -> do
+                    FS.writeAt fs file offset bytes
+                    name <- lookup file <$> IORef.readIORef paths
+                    when (name == Just metadata && offset > FS.Offset 0) (IORef.writeIORef forceWritten True)
+                , FS.syncFile = \file -> do
+                    name <- lookup file <$> IORef.readIORef paths
+                    n <- if name == Just catalog then IORef.atomicModifyIORef' catalogSyncs (\i -> (i + 1, i + 1)) else pure 0
+                    written <- IORef.readIORef forceWritten
+                    let target = case phase of
+                            CatalogSecond -> name == Just catalog && n == 2
+                            CellA -> name == Just cellA
+                            Force -> name == Just metadata && written
+                    when target $ do
+                        IORef.modifyIORef' hits (+ 1)
+                        Simulated.injectFault control "syncFile" 1 (if before then Simulated.CrashBefore kind else Simulated.CrashAfter kind)
+                    FS.syncFile fs file
+                }
+    pure (crashing, hits)
+
+testUncertainForce :: IO ()
+testUncertainForce = do
+    (fs, control) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    history fs (Startup.catalog created)
+    (crashing, hits) <- crashAtPhase fs control Force True Simulated.ProcessCrash
+    failed <- try (Startup.open crashing walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
+    count <- IORef.readIORef hits
+    check "process crash before force sync" (count == 1 && case failed of Left (Simulated.SimCrash Simulated.ProcessCrash) -> True; _ -> False)
+    Simulated.restart control
+    scan <- Metadata.inspectReclamation fs
+    check "complete force append survives process crash" (Metadata.scanCovered scan == WSID 3)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "uncertain force opens at durable frontier" (Startup.persisted recovered == WSID 3)
+    checkSnapshots fs recovered
+
 testRepeatedCrashes :: IO ()
 testRepeatedCrashes = do
     (fs, control) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
-    forM_ [(4, False, WSID 0), (5, False, WSID 0), (7, True, WSID 0), (7, False, WSID 3)] $ \(n, before, expected) -> do
-        let fault = if before then Simulated.CrashBefore Simulated.PowerLoss else Simulated.CrashAfter Simulated.PowerLoss
-        Simulated.injectFault control "syncFile" n fault
-        failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
-        check "crash interrupted startup" (case failed of Left (Simulated.SimCrash Simulated.PowerLoss) -> True; _ -> False)
+    forM_ [(CatalogSecond, False, WSID 0), (CellA, False, WSID 0), (Force, True, WSID 0), (Force, False, WSID 3)] $ \(phase, before, expected) -> do
+        (crashing, hits) <- crashAtPhase fs control phase before Simulated.PowerLoss
+        failed <- try (Startup.open crashing walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
+        count <- IORef.readIORef hits
+        check "crash interrupted intended phase" (count == 1 && case failed of Left (Simulated.SimCrash Simulated.PowerLoss) -> True; _ -> False)
         Simulated.restart control
         scan <- Metadata.inspectReclamation fs
         check "crash leaves phase-appropriate frontier" (Metadata.scanCovered scan == expected)
@@ -275,6 +342,14 @@ testFinalSyncFailure = do
     check "failed final Cell sync leaves old frontier" (Metadata.scanCovered scan == WSID 0)
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "final Cell sync failure retries" (Startup.persisted recovered == WSID 3)
+    checkSnapshots fs recovered
+
+checkSnapshots :: FS.FS f -> Startup.Summary -> IO ()
+checkSnapshots fs summary = forM_ [(10, 1, "updated A"), (20, 0, "initial B")] $ \(suid, version, bytes) -> do
+    descriptor <- maybe (fail "recovered binding missing") pure (Catalog.retainedLookup suid (Startup.catalog summary))
+    binding <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+    value <- Cell.open fs binding
+    check "recovered snapshot" (Cell.snapshotVersion value == version && Cell.snapshotBytes value == bytes)
 
 testMalformed :: IO ()
 testMalformed = do
@@ -460,9 +535,9 @@ testGrowthRepair = do
     FS.withFile fs path FS.ReadWrite $ \file -> do
         FS.writeAt fs file (FS.Offset 8192) "corrupt untouched"
         FS.syncFile fs file
-    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
+    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either CatalogStore.CatalogError Startup.Summary)
     scan <- Metadata.inspectReclamation fs
-    check "damaged untouched page blocks replay" (either (const True) (const False) failed && Metadata.scanCovered scan == WSID 64)
+    check "damaged untouched page blocks replay" (case failed of Left (CatalogStore.CatalogError "bad descriptor checksum") -> Metadata.scanCovered scan == WSID 64; _ -> False)
   where
     submitCreate wal root suid = do
         plan <- right (Catalog.prepareCreate suid 1 1 "initial" root)
@@ -716,6 +791,39 @@ testPartialWorkerStartup = do
         done <- MVar.tryReadMVar finished
         check "partial worker launch joined before ownership release" (either (const True) (const False) outcome && done == Just ())
     FS.withExclusiveLock fs lockPath (const (pure ()))
+
+testWorkerJoinCancellation :: IO ()
+testWorkerJoinCancellation = do
+    (fs, control) <- Simulated.newSimulatedFS
+    started <- MVar.newEmptyMVar
+    joining <- MVar.newEmptyMVar
+    finalizing <- MVar.newEmptyMVar
+    release <- MVar.newEmptyMVar
+    finished <- MVar.newEmptyMVar
+    blocked <- MVar.newEmptyMVar
+    let lockPath = FS.root FS.</> either error id (FS.fileName "db.lock")
+        stalePath = FS.root FS.</> either error id (FS.fileName "stale")
+        worker = Service.Worker "join cancellation" ((MVar.putMVar started () >> MVar.takeMVar blocked >> FS.withFile fs stalePath FS.CreateNew (const (pure ()))) `finally` (MVar.putMVar finalizing () >> MVar.takeMVar release))
+        parent = FS.withExclusiveLock fs lockPath $ \_ ->
+            bracket (startWorkersWith [worker] (MVar.takeMVar started)) (stopWorkersWith (MVar.putMVar joining ())) (const (pure ()))
+    thread <- forkFinally parent (MVar.putMVar finished)
+    entered <- Timeout.timeout 5000000 (MVar.takeMVar joining)
+    check "worker join reached after stop" (entered == Just ())
+    _ <- forkIO (killThread thread)
+    cleaning <- Timeout.timeout 5000000 (MVar.takeMVar finalizing)
+    check "worker cancellation reached finalizer" (cleaning == Just ())
+    _ <- forkIO (killThread thread)
+    locked <- try (FS.withExclusiveLock fs lockPath (const (pure ()))) :: IO (Either FS.FSException ())
+    check "lock retained while worker finalizes" (case locked of Left e -> FS.fsError e == FS.LockUnavailable; _ -> False)
+    MVar.putMVar release ()
+    done <- Timeout.timeout 5000000 (MVar.readMVar finished)
+    check "cancelled worker joined before lock release" (case done of Just (Left _) -> True; _ -> False)
+    FS.withExclusiveLock fs lockPath (const (pure ()))
+    Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.ProcessCrash)
+    _ <- try (FS.listDirectory fs FS.root) :: IO (Either Simulated.SimCrash [FS.FileName])
+    Simulated.restart control
+    names <- FS.listDirectory fs FS.root
+    check "cancelled worker cannot mutate after restart" (either error id (FS.fileName "stale") `notElem` names)
 
 testCancelledStartup :: IO ()
 testCancelledStartup = do
