@@ -7,7 +7,7 @@ library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
                    ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata, ConventDB.WAL,
                    ConventDB.Catalog, ConventDB.Catalog.Page, ConventDB.Catalog.Store, ConventDB.Storage.Content,
-                   ConventDB.Cell, ConventDB.Cell.Codec, ConventDB.Cell.State, ConventDB.Cell.Store, ConventDB.Cell.Recovery
+                   ConventDB.Cell, ConventDB.Cell.Codec, ConventDB.Cell.State, ConventDB.Cell.Store, ConventDB.Cell.Recovery, ConventDB.Startup
   other-modules: ConventDB.Cell.Types, ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
                  ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.FileProgress, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WAL.Recovery
   hs-source-dirs: src
@@ -66,6 +66,15 @@ test-suite cell-tests
   type: exitcode-stdio-1.0
   main-is: Main.hs
   hs-source-dirs: test/cell
+  build-depends: base, bytestring, directory, filepath, stm, unix, convent-db
+  default-language: Haskell2010
+  default-extensions: ImportQualifiedPost
+  ghc-options: -Wall -Werror=missing-import-lists -Werror=missing-export-lists -Werror=prepositive-qualified-module -threaded
+
+test-suite startup-tests
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test/startup
   build-depends: base, bytestring, directory, filepath, stm, unix, convent-db
   default-language: Haskell2010
   default-extensions: ImportQualifiedPost
