@@ -127,6 +127,7 @@ main = do
     testUnknownType
     testDelete
     testDataAlone
+    testSeveralUpdates
     testGrowthRepair
     testReuse
     testLinux
@@ -279,7 +280,7 @@ testDelete = do
     check "cleanup is idempotent" (Startup.persisted again == WSID 5)
 
 testDataAlone :: IO ()
-testDataAlone = do
+testDataAlone = forM_ [False, True] $ \corrupt -> do
     (fs, _) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
@@ -287,7 +288,11 @@ testDataAlone = do
     desc <- maybe (fail "missing A") pure (Catalog.retainedLookup 10 (Startup.catalog before))
     bound <- right (Cell.binding (Startup.databaseIdentity before) desc)
     let unitFile = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "000000000000000a", "state.dat"])
-    FS.removeFile fs unitFile
+    if corrupt
+        then FS.withFile fs unitFile FS.ReadWrite $ \file -> do
+            FS.writeAt fs file (FS.Offset 0) "corrupt"
+            FS.syncFile fs file
+        else FS.removeFile fs unitFile
     value <- right (Cell.snapshot 9 "full replacement")
     let body = encodeValue (changeCodec (Cell.codecs (WSID 1))) (Cell.change (WSID 1) value)
     content <- right (Content.encode 10 (WSID 4) (Content.Data body))
@@ -301,7 +306,7 @@ testDataAlone = do
             check "replacement durable" (done == Just ())
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     actual <- Cell.open fs bound
-    check "DATA restores missing file" (Startup.persisted recovered == WSID 4 && actual == value)
+    check "DATA restores missing or corrupt file" (Startup.persisted recovered == WSID 4 && actual == value)
 
 testGrowthRepair :: IO ()
 testGrowthRepair = do
@@ -480,3 +485,26 @@ testCreationMismatch = do
     failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
     scan <- Metadata.inspectReclamation fs
     check "creation mismatch blocks frontier" (either (const True) (const False) failed && Metadata.scanCovered scan == WSID 3)
+
+testSeveralUpdates :: IO ()
+testSeveralUpdates = do
+    (fs, _) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    plan <- right (Catalog.prepareCreate 10 1 1 "initial" (Startup.catalog created))
+    (createBytes, _, _) <- right (Catalog.materialize (WSID 1) plan)
+    withWal fs $ \wal -> do
+        createdResult <- WAL.submit wal 10 (const createBytes) (const (pure ()))
+        check "multi-update CREATE admitted" (createdResult == WAL.Submitted (WSID 1))
+        forM_ [1 .. 3] $ \version -> do
+            value <- right (Cell.snapshot version (ByteString.singleton (fromIntegral version)))
+            let wsid = WSID (version + 1)
+                body = encodeValue (changeCodec (Cell.codecs (WSID 1))) (Cell.change (WSID 1) value)
+            bytes <- right (Content.encode 10 wsid (Content.Data body))
+            result <- WAL.submit wal 10 (const bytes) (const (pure ()))
+            check "multi-update DATA admitted" (result == WAL.Submitted wsid)
+        durable wal (WSID 4)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    desc <- maybe (fail "multi-update Cell missing") pure (Catalog.retainedLookup 10 (Startup.catalog recovered))
+    bound <- right (Cell.binding (Startup.databaseIdentity recovered) desc)
+    value <- Cell.open fs bound
+    check "latest of several DATA images wins" (Startup.persisted recovered == WSID 4 && Cell.snapshotVersion value == 3 && Cell.snapshotBytes value == ByteString.singleton 3)
