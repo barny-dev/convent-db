@@ -2,7 +2,7 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, yield)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try, uninterruptibleMask_)
@@ -27,6 +27,7 @@ import Data.Bits (shiftR)
 import Data.ByteString qualified as ByteString
 import Data.IORef qualified as IORef
 import Data.Maybe (isNothing)
+import GHC.Conc qualified as Conc
 import System.Directory qualified as Directory
 import System.FilePath qualified as FilePath
 import System.Posix.Process qualified as Process
@@ -792,6 +793,18 @@ testPartialWorkerStartup = do
         check "partial worker launch joined before ownership release" (either (const True) (const False) outcome && done == Just ())
     FS.withExclusiveLock fs lockPath (const (pure ()))
 
+waitBlocked :: String -> ThreadId -> Conc.BlockReason -> IO ()
+waitBlocked name thread reason = do
+    let loop = do
+            status <- Conc.threadStatus thread
+            case status of
+                Conc.ThreadBlocked actual | actual == reason -> pure ()
+                Conc.ThreadFinished -> fail (name ++ ": thread finished")
+                Conc.ThreadDied -> fail (name ++ ": thread died")
+                _ -> yield >> loop
+    result <- Timeout.timeout 5000000 loop
+    check name (result == Just ())
+
 testWorkerJoinCancellation :: IO ()
 testWorkerJoinCancellation = do
     (fs, control) <- Simulated.newSimulatedFS
@@ -809,10 +822,12 @@ testWorkerJoinCancellation = do
     thread <- forkFinally parent (MVar.putMVar finished)
     entered <- Timeout.timeout 5000000 (MVar.takeMVar joining)
     check "worker join reached after stop" (entered == Just ())
+    waitBlocked "parent blocked joining worker" thread Conc.BlockedOnMVar
     _ <- forkIO (killThread thread)
     cleaning <- Timeout.timeout 5000000 (MVar.takeMVar finalizing)
     check "worker cancellation reached finalizer" (cleaning == Just ())
-    _ <- forkIO (killThread thread)
+    sender <- forkIO (killThread thread)
+    waitBlocked "second cancellation waits for cleanup" sender Conc.BlockedOnException
     locked <- try (FS.withExclusiveLock fs lockPath (const (pure ()))) :: IO (Either FS.FSException ())
     check "lock retained while worker finalizes" (case locked of Left e -> FS.fsError e == FS.LockUnavailable; _ -> False)
     MVar.putMVar release ()
