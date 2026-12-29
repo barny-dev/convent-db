@@ -5,8 +5,9 @@ module Main (main) where
 import Control.Concurrent (ThreadId, forkFinally, killThread)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
-import Control.Exception (SomeException, bracket, onException, throwIO, try)
+import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try)
 import Control.Monad (foldM_, forM_, unless, when)
+import ConventDB.CRC32C qualified as CRC32C
 import ConventDB.Catalog qualified as Catalog
 import ConventDB.Catalog.Page (Descriptor (descriptorState), SlotState (Tombstone))
 import ConventDB.Catalog.Page qualified as Page
@@ -21,8 +22,10 @@ import ConventDB.Storage.Content (CatalogCreate (CatalogCreate), Codec (encodeVa
 import ConventDB.Storage.Content qualified as Content
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
+import Data.Bits (shiftR)
 import Data.ByteString qualified as ByteString
 import Data.IORef qualified as IORef
+import Data.Maybe (isNothing)
 import System.Directory qualified as Directory
 import System.FilePath qualified as FilePath
 import System.Posix.Process qualified as Process
@@ -44,17 +47,21 @@ identity :: IO ByteString.ByteString
 identity = pure (ByteString.pack [0 .. 15])
 
 startWorkers :: Service.Service WAL.WAL -> IO [(ThreadId, MVar.MVar (Either SomeException ()))]
-startWorkers service = do
+startWorkers service = startWorkersWith (Service.workers service) (pure ())
+
+startWorkersWith :: [Service.Worker] -> IO () -> IO [(ThreadId, MVar.MVar (Either SomeException ()))]
+startWorkersWith actions afterLaunch = mask $ \restore -> do
     started <- IORef.newIORef []
     let launch worker = do
             done <- MVar.newEmptyMVar
-            thread <- forkFinally (Service.runWorker worker) (MVar.putMVar done)
+            thread <- forkFinally (restore (Service.runWorker worker)) (MVar.putMVar done)
             IORef.modifyIORef' started ((thread, done) :)
+            restore afterLaunch
         cancel = do
             workers <- IORef.readIORef started
             mapM_ (killThread . fst) workers
-            mapM_ (MVar.takeMVar . snd) workers
-    mapM_ launch (Service.workers service) `onException` cancel
+            mapM_ (MVar.readMVar . snd) workers
+    mapM_ launch actions `onException` cancel
     IORef.readIORef started
 
 stopWorkers :: (WAL.WAL, [(ThreadId, MVar.MVar (Either SomeException ()))]) -> IO ()
@@ -63,7 +70,10 @@ stopWorkers (wal, workers) = do
     case stopped of
         Right (Just ()) -> pure ()
         _ -> mapM_ (killThread . fst) workers
-    joined <- Timeout.timeout 5000000 (mapM (MVar.takeMVar . snd) workers)
+    joined <- Timeout.timeout 5000000 (mapM (MVar.readMVar . snd) workers)
+    when (isNothing joined) $ do
+        mapM_ (killThread . fst) workers
+        mapM_ (MVar.readMVar . snd) workers
     case stopped of
         Left e -> throwIO e
         Right Nothing -> fail "workers did not stop"
@@ -114,21 +124,27 @@ main = do
     check "B retained original CREATE bytes" (Cell.snapshotVersion actualB == 0 && Cell.snapshotBytes actualB == "initial B")
     twice <- Startup.open fs walDir WAL.defaultConfig pid
     check "repeated open" (Startup.persisted twice == WSID 3)
-    failed <- try (Startup.create fs walDir WAL.defaultConfig pid identity) :: IO (Either SomeException Startup.Summary)
-    check "cannot recreate" (either (const True) (const False) failed)
+    failed <- try (Startup.create fs walDir WAL.defaultConfig pid (fail "identity requested on retry")) :: IO (Either Startup.StartupError Startup.Summary)
+    check "cannot recreate" (case failed of Left Startup.DatabaseAlreadyExists -> True; _ -> False)
     testLock fs
     testCreationFailures
+    testMissingRoots
     testDamagedCatalog
     testFailures
+    testFinalSyncFailure
     testBarrier
+    testCancelledStartup
+    testPartialWorkerStartup
     testRepeatedCrashes
     testMalformed
     testCreationMismatch
+    testContradictoryDelete
     testUnknownType
     testDelete
     testDataAlone
     testSeveralUpdates
     testGrowthRepair
+    testGrowthBoundary
     testReuse
     testLinux
     putStrLn "startup integration passed"
@@ -141,6 +157,20 @@ testLock fs = do
         result <- try (Startup.open fs walDir WAL.defaultConfig (pure "different PID")) :: IO (Either Startup.StartupError Startup.Summary)
         after <- FS.readEntireFile fs lockPath
         check "lock contention preserves PID" (case result of Left Startup.DatabaseInUse -> before == after; _ -> False)
+
+testMissingRoots :: IO ()
+testMissingRoots = forM_ ["catalog", "su", "wal"] $ \name -> do
+    (fs, _) <- Simulated.newSimulatedFS
+    _ <- Startup.create fs walDir WAL.defaultConfig pid identity
+    let dir = FS.root FS.</> either error id (FS.fileName name)
+        reclamation = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+    before <- FS.readEntireFile fs reclamation
+    contents <- FS.listDirectory fs dir
+    forM_ contents (FS.removeFile fs . (dir FS.</>))
+    FS.removeDirectory fs dir
+    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either FS.FSException Startup.Summary)
+    after <- FS.readEntireFile fs reclamation
+    check "missing required root fails before recovery" (case failed of Left e -> FS.fsError e == FS.NotFound && before == after; _ -> False)
 
 testDamagedCatalog :: IO ()
 testDamagedCatalog = do
@@ -182,15 +212,68 @@ testRepeatedCrashes = do
     (fs, control) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
-    forM_ [3, 5, 7] $ \n -> do
+    forM_ [(3, WSID 0), (5, WSID 0), (7, WSID 3)] $ \(n, expected) -> do
         Simulated.injectFault control "syncFile" n (Simulated.CrashAfter Simulated.PowerLoss)
-        failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
-        check "crash interrupted startup" (either (const True) (const False) failed)
+        failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
+        check "crash interrupted startup" (case failed of Left (Simulated.SimCrash Simulated.PowerLoss) -> True; _ -> False)
         Simulated.restart control
         scan <- Metadata.inspectReclamation fs
-        check "crash leaves an all-or-nothing frontier" (Metadata.scanCovered scan `elem` [WSID 0, WSID 3])
+        check "crash leaves phase-appropriate frontier" (Metadata.scanCovered scan == expected)
     final <- Startup.open fs walDir WAL.defaultConfig pid
     check "repeated crashes converge" (Startup.persisted final == WSID 3)
+    forM_ [(10, 1, "updated A"), (20, 0, "initial B")] $ \(suid, version, bytes) -> do
+        descriptor <- maybe (fail "repeated crash binding missing") pure (Catalog.retainedLookup suid (Startup.catalog final))
+        binding <- right (Cell.binding (Startup.databaseIdentity final) descriptor)
+        value <- Cell.open fs binding
+        check "repeated crash snapshot" (Cell.snapshotVersion value == version && Cell.snapshotBytes value == bytes)
+    let reclamation = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+    before <- FS.readEntireFile fs reclamation
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    after <- FS.readEntireFile fs reclamation
+    check "repeated open preserves metadata bytes" (before == after)
+    value <- right (Cell.snapshot 2 "next")
+    let body = encodeValue (changeCodec (Cell.codecs (WSID 1))) (Cell.change (WSID 1) value)
+    bytes <- right (Content.encode 10 (WSID 4) (Content.Data body))
+    withWal fs $ \wal -> do
+        submitted <- WAL.submit wal 10 (const bytes) (const (pure ()))
+        check "WAL continues after recovered span" (submitted == WAL.Submitted (WSID 4))
+        durable wal (WSID 4)
+
+testFinalSyncFailure :: IO ()
+testFinalSyncFailure = do
+    (fs, control) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    history fs (Startup.catalog created)
+    paths <- IORef.newIORef []
+    reached <- IORef.newIORef False
+    let targetPath = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "0000000000000014", "state.dat"])
+        failing =
+            fs
+                { FS.openFile = \path mode -> do
+                    file <- FS.openFile fs path mode
+                    IORef.modifyIORef' paths ((file, path) :)
+                    pure file
+                , FS.closeFile = \file -> do
+                    IORef.modifyIORef' paths (filter ((/= file) . fst))
+                    FS.closeFile fs file
+                , FS.syncFile = \file -> do
+                    path <- lookup file <$> IORef.readIORef paths
+                    if path == Just targetPath
+                        then do
+                            IORef.writeIORef reached True
+                            throwIO (FS.FSException "syncFile" path FS.OtherIOError "final Cell sync failure")
+                        else FS.syncFile fs file
+                }
+    result <- try (Startup.open failing walDir WAL.defaultConfig pid) :: IO (Either FS.FSException Startup.Summary)
+    hit <- IORef.readIORef reached
+    check "final Cell sync failure propagated" (hit && case result of Left e -> FS.fsDiagnostic e == "final Cell sync failure"; _ -> False)
+    Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.PowerLoss)
+    _ <- try (FS.listDirectory fs FS.root) :: IO (Either SomeException [FS.FileName])
+    Simulated.restart control
+    scan <- Metadata.inspectReclamation fs
+    check "failed final Cell sync leaves old frontier" (Metadata.scanCovered scan == WSID 0)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "final Cell sync failure retries" (Startup.persisted recovered == WSID 3)
 
 testMalformed :: IO ()
 testMalformed = do
@@ -206,8 +289,8 @@ testMalformed = do
             check "malformed record admitted" (result == WAL.Submitted (WSID 4))
             done <- Timeout.timeout 5000000 (STM.atomically (WAL.awaitDurable wal (WSID 4)))
             check "malformed record durable" (done == Just ())
-    result <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
-    check "malformed Cell data rejected" (either (const True) (const False) result)
+    result <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "malformed Cell data rejected" (case result of Left (Startup.StartupError "truncated Cell DATA") -> True; _ -> False)
     scan <- Metadata.inspectReclamation fs
     check "malformed payload did not advance frontier" (Metadata.scanCovered scan == Startup.persisted recovered)
 
@@ -222,10 +305,17 @@ testLinux = do
         history fs (Startup.catalog created)
         reopened <- Startup.open fs walDir WAL.defaultConfig pid
         check "Linux recovery" (Startup.persisted reopened == WSID 3)
+        expectedIdentity <- identity >>= right . Metadata.identity
+        check "Linux identity" (Startup.databaseIdentity reopened == expectedIdentity)
+        forM_ [(10, 1, "updated A"), (20, 0, "initial B")] $ \(suid, version, bytes) -> do
+            descriptor <- maybe (fail "Linux binding missing") pure (Catalog.retainedLookup suid (Startup.catalog reopened))
+            binding <- right (Cell.binding (Startup.databaseIdentity reopened) descriptor)
+            value <- Cell.open fs binding
+            check "Linux recovered snapshot" (Cell.snapshotVersion value == version && Cell.snapshotBytes value == bytes)
 
 testDelete :: IO ()
 testDelete = do
-    (fs, _) <- Simulated.newSimulatedFS
+    (fs, control) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
     before <- Startup.open fs walDir WAL.defaultConfig pid
@@ -269,7 +359,39 @@ testDelete = do
     check "cleanup may fail after persisted frontier advances" (Metadata.scanCovered scan == WSID 5)
     installed <- IORef.readIORef seen
     check "updated value installed before cleanup" (installed == Just newValue)
-    after <- Startup.open tracing walDir WAL.defaultConfig pid
+    removed <- IORef.newIORef False
+    let crashAfterRemoval =
+            fs
+                { FS.removeFile = \path -> do
+                    case reverse (FS.pathComponents path) of
+                        name : _ | FS.fileNameString name == "state.dat" -> do
+                            IORef.writeIORef removed True
+                            Simulated.injectFault control "removeFile" 1 (Simulated.CrashAfter Simulated.PowerLoss)
+                        _ -> pure ()
+                    FS.removeFile fs path
+                }
+    crashed <- try (Startup.open crashAfterRemoval walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
+    wasRemoved <- IORef.readIORef removed
+    check "crash after Cell removal occurred" (wasRemoved && case crashed of Left _ -> True; _ -> False)
+    Simulated.restart control
+    afterCrash <- Metadata.inspectReclamation fs
+    check "removal crash retains covered deletion" (Metadata.scanCovered afterCrash == WSID 5)
+    removedDirectory <- IORef.newIORef False
+    let unitDir = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "000000000000000a"])
+        ambiguousRemoval =
+            fs
+                { FS.removeDirectory = \path -> do
+                    FS.removeDirectory fs path
+                    when (path == unitDir) $ do
+                        IORef.writeIORef removedDirectory True
+                        throwIO (FS.FSException "removeDirectory" (Just path) FS.OtherIOError "failure after visible removal")
+                }
+    ambiguous <- try (Startup.open ambiguousRemoval walDir WAL.defaultConfig pid) :: IO (Either FS.FSException Startup.Summary)
+    directoryRemoved <- IORef.readIORef removedDirectory
+    check "directory removal reported failure after mutation" (directoryRemoved && case ambiguous of Left e -> FS.fsDiagnostic e == "failure after visible removal"; _ -> False)
+    afterDirectoryFailure <- Metadata.inspectReclamation fs
+    check "directory removal failure retains coverage" (Metadata.scanCovered afterDirectoryFailure == WSID 5)
+    after <- Startup.open fs walDir WAL.defaultConfig pid
     check "deletion covered at equality" (Startup.persisted after == WSID 5)
     case Catalog.retainedLookup 10 (Startup.catalog after) of
         Just d -> check "tombstone retained" (descriptorState d == Tombstone (WSID 5))
@@ -348,6 +470,55 @@ testGrowthRepair = do
         check "growth create admitted" (submitted == WAL.Submitted (WSID suid))
         pure next
 
+testGrowthBoundary :: IO ()
+testGrowthBoundary = do
+    (fs, control) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    withWal fs $ \wal -> do
+        foldM_ (submitCreate wal) (Startup.catalog created) [1 .. 64]
+        durable wal (WSID 64)
+    paths <- IORef.newIORef []
+    reached <- IORef.newIORef False
+    let catalogPath = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["catalog", "catalog.dat"])
+        crashing =
+            fs
+                { FS.openFile = \path mode -> do
+                    file <- FS.openFile fs path mode
+                    IORef.modifyIORef' paths ((file, path) :)
+                    pure file
+                , FS.closeFile = \file -> do
+                    IORef.modifyIORef' paths (filter ((/= file) . fst))
+                    FS.closeFile fs file
+                , FS.writeAt = \file offset bytes -> do
+                    FS.writeAt fs file offset bytes
+                    path <- lookup file <$> IORef.readIORef paths
+                    when (path == Just catalogPath && offset == FS.Offset 8192) $ do
+                        IORef.writeIORef reached True
+                        Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.ProcessCrash)
+                        _ <- FS.listDirectory fs FS.root
+                        pure ()
+                }
+    interrupted <- try (Startup.open crashing walDir WAL.defaultConfig pid) :: IO (Either Simulated.SimCrash Startup.Summary)
+    hit <- IORef.readIORef reached
+    check "growth descriptor written before process crash" (hit && case interrupted of Left _ -> True; _ -> False)
+    Simulated.restart control
+    scan <- Metadata.inspectReclamation fs
+    check "growth crash keeps old frontier" (Metadata.scanCovered scan == WSID 0)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "growth replay restores all bindings" (Startup.persisted recovered == WSID 64 && all (\suid -> case Catalog.retainedLookup suid (Startup.catalog recovered) of Just _ -> True; _ -> False) [1 .. 64])
+    forM_ [1, 63, 64] $ \suid -> do
+        descriptor <- maybe (fail "growth binding missing") pure (Catalog.retainedLookup suid (Startup.catalog recovered))
+        binding <- right (Cell.binding (Startup.databaseIdentity recovered) descriptor)
+        value <- Cell.open fs binding
+        check "growth Cell snapshot" (Cell.snapshotVersion value == 0 && Cell.snapshotBytes value == "growth")
+  where
+    submitCreate wal root suid = do
+        plan <- right (Catalog.prepareCreate suid 1 1 "growth" root)
+        (bytes, next, _) <- right (Catalog.materialize (WSID suid) plan)
+        submitted <- WAL.submit wal suid (const bytes) (const (pure ()))
+        check "growth boundary create admitted" (submitted == WAL.Submitted (WSID suid))
+        pure next
+
 testReuse :: IO ()
 testReuse = do
     (fs, _) <- Simulated.newSimulatedFS
@@ -362,6 +533,17 @@ testReuse = do
         result <- WAL.submit wal 1 (const deleteBytes) (const (pure ()))
         check "reuse delete admitted" (result == WAL.Submitted (WSID 64))
         durable wal (WSID 64)
+    let unitDir = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "0000000000000001"])
+        unitFile = unitDir FS.</> either error id (FS.fileName "state.dat")
+    baseline <- FS.readEntireFile fs unitFile
+    FS.removeFile fs unitFile
+    missing <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either FS.FSException Startup.Summary)
+    oldFrontier <- Metadata.inspectReclamation fs
+    check "DELETE requires its durable baseline" (case missing of Left e -> FS.fsError e == FS.NotFound && Metadata.scanCovered oldFrontier == WSID 63; _ -> False)
+    FS.withFile fs unitFile FS.CreateNew $ \file -> do
+        FS.writeAt fs file (FS.Offset 0) baseline
+        FS.syncFile fs file
+    FS.syncDirectory fs unitDir
     deleted <- Startup.open fs walDir WAL.defaultConfig pid
     replacement <- right (Catalog.prepareCreate 100 1 1 "replacement" (Startup.catalog deleted))
     (bytes, _, content) <- right (Catalog.materialize (WSID 65) replacement)
@@ -397,32 +579,68 @@ durable wal wsid = do
 
 testCreationFailures :: IO ()
 testCreationFailures = do
+    (empty, _) <- Simulated.newSimulatedFS
+    missing <- try (Startup.open empty walDir WAL.defaultConfig pid) :: IO (Either FS.FSException Startup.Summary)
+    check "missing bootstrap fails open" (case missing of Left e -> FS.fsError e == FS.NotFound; _ -> False)
+    let path parts = foldl (FS.</>) FS.root (map (either error id . FS.fileName) parts)
+    (overlap, _) <- Simulated.newSimulatedFS
+    invalid <- try (Startup.create overlap (path ["bootstrap.dat.tmp.test"]) WAL.defaultConfig pid (fail "identity requested for overlap")) :: IO (Either Startup.StartupError Startup.Summary)
+    check "reserved WAL name rejected" (case invalid of Left (Startup.StartupError "WAL directory overlaps a database structure") -> True; _ -> False)
+    (nested, _) <- Simulated.newSimulatedFS
+    let nestedWal = path ["dedicated", "wal"]
+    _ <- Startup.create nested nestedWal WAL.defaultConfig pid identity
+    reopenedNested <- Startup.open nested nestedWal WAL.defaultConfig pid
+    check "nested WAL directory accepted" (Startup.persisted reopenedNested == WSID 0)
+    (sentinelFs, _) <- Simulated.newSimulatedFS
+    let sentinel = path ["sentinel"]
+    FS.withFile sentinelFs sentinel FS.CreateNew $ \file -> FS.writeAt sentinelFs file (FS.Offset 0) "preserve"
+    sentinelBefore <- FS.readEntireFile sentinelFs sentinel
+    sentinelResult <- try (Startup.create sentinelFs walDir WAL.defaultConfig pid (fail "identity requested for sentinel")) :: IO (Either Startup.StartupError Startup.Summary)
+    sentinelAfter <- FS.readEntireFile sentinelFs sentinel
+    check "incomplete sentinel retained" (case sentinelResult of Left (Startup.StartupError "incomplete database creation") -> sentinelBefore == sentinelAfter; _ -> False)
     (incomplete, fault) <- Simulated.newSimulatedFS
     Simulated.injectFault fault "syncFile" 1 (Simulated.Fail FS.OtherIOError)
     failed <- try (Startup.create incomplete walDir WAL.defaultConfig pid identity) :: IO (Either SomeException Startup.Summary)
     check "creation failure propagated" (either (const True) (const False) failed)
     names <- FS.listDirectory incomplete FS.root
-    retry <- try (Startup.create incomplete walDir WAL.defaultConfig pid identity) :: IO (Either SomeException Startup.Summary)
+    retry <- try (Startup.create incomplete walDir WAL.defaultConfig pid (fail "identity requested for incomplete root")) :: IO (Either Startup.StartupError Startup.Summary)
     after <- FS.listDirectory incomplete FS.root
-    check "incomplete root preserved" (either (const True) (const False) retry && names == after)
+    check "incomplete root preserved" (case retry of Left (Startup.StartupError "incomplete database creation") -> names == after; _ -> False)
     (ack, control) <- Simulated.newSimulatedFS
     Simulated.injectFault control "renameFile" 1 (Simulated.CrashAfter Simulated.PowerLoss)
     result <- try (Startup.create ack walDir WAL.defaultConfig pid identity) :: IO (Either SomeException Startup.Summary)
     check "bootstrap acknowledgement lost" (either (const True) (const False) result)
     Simulated.restart control
-    exists <- try (Startup.create ack walDir WAL.defaultConfig pid identity) :: IO (Either SomeException Startup.Summary)
-    check "lost acknowledgement prevents recreating" (either (const True) (const False) exists)
-    opened <- Startup.open ack walDir WAL.defaultConfig pid
-    check "lost acknowledgement opens existing database" (Startup.persisted opened == WSID 0)
     let bootstrap = FS.root FS.</> either error id (FS.fileName "bootstrap.dat")
         reclamation = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+    bootstrapBeforeRetry <- FS.readEntireFile ack bootstrap
+    reclamationBeforeRetry <- FS.readEntireFile ack reclamation
+    exists <- try (Startup.create ack walDir WAL.defaultConfig pid (fail "identity requested after lost acknowledgement")) :: IO (Either Startup.StartupError Startup.Summary)
+    check "lost acknowledgement prevents recreating" (case exists of Left Startup.DatabaseAlreadyExists -> True; _ -> False)
+    bootstrapAfterRetry <- FS.readEntireFile ack bootstrap
+    reclamationAfterRetry <- FS.readEntireFile ack reclamation
+    check "creation retry preserves installed metadata" (bootstrapBeforeRetry == bootstrapAfterRetry && reclamationBeforeRetry == reclamationAfterRetry)
+    opened <- Startup.open ack walDir WAL.defaultConfig pid
+    expectedIdentity <- identity >>= right . Metadata.identity
+    check "lost acknowledgement opens existing database" (Startup.persisted opened == WSID 0 && Startup.databaseIdentity opened == expectedIdentity)
+    originalBootstrap <- FS.readEntireFile ack bootstrap
     FS.withFile ack bootstrap FS.ReadWrite $ \file -> do
         FS.writeAt ack file (FS.Offset 0) "invalid"
         FS.syncFile ack file
     before <- FS.readEntireFile ack reclamation
     corrupt <- try (Startup.open ack walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
+    corruptCreate <- try (Startup.create ack walDir WAL.defaultConfig pid (fail "identity requested for malformed bootstrap")) :: IO (Either Metadata.MetadataError Startup.Summary)
     afterReclamation <- FS.readEntireFile ack reclamation
     check "invalid bootstrap fails before recovery" (either (const True) (const False) corrupt && before == afterReclamation)
+    check "invalid bootstrap is not already-created" (case corruptCreate of Left Metadata.InvalidBootstrap -> True; _ -> False)
+    let prefix = ByteString.take 8 originalBootstrap <> ByteString.pack [2, 0, 0, 0] <> ByteString.take 16 (ByteString.drop 12 originalBootstrap)
+        checksum = CRC32C.crc32c prefix
+        encodedChecksum = ByteString.pack [fromIntegral (checksum `shiftR` n) | n <- [0, 8, 16, 24]]
+    FS.withFile ack bootstrap FS.ReadWrite $ \file -> do
+        FS.writeAt ack file (FS.Offset 0) (prefix <> encodedChecksum)
+        FS.syncFile ack file
+    unsupported <- try (Startup.create ack walDir WAL.defaultConfig pid (fail "identity requested for unsupported bootstrap")) :: IO (Either Metadata.MetadataError Startup.Summary)
+    check "unsupported bootstrap version reported" (case unsupported of Left (Metadata.UnsupportedDatabaseVersion 2) -> True; _ -> False)
 
 testUnknownType :: IO ()
 testUnknownType = do
@@ -434,24 +652,31 @@ testUnknownType = do
         submitted <- WAL.submit wal 10 (const bytes) (const (pure ()))
         check "unknown type admitted into WAL" (submitted == WAL.Submitted (WSID 1))
         durable wal (WSID 1)
-    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
+    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
     scan <- Metadata.inspectReclamation fs
-    check "unknown required implementation blocks recovery" (either (const True) (const False) failed && Metadata.scanCovered scan == WSID 0)
+    check "unknown required implementation blocks recovery" (case failed of Left (Startup.StartupError "unsupported Cell type or version") -> Metadata.scanCovered scan == WSID 0; _ -> False)
 
 testBarrier :: IO ()
 testBarrier = do
     (fs, _) <- Simulated.newSimulatedFS
     created <- Startup.create fs walDir WAL.defaultConfig pid identity
     history fs (Startup.catalog created)
-    count <- IORef.newIORef (0 :: Int)
+    paths <- IORef.newIORef []
     reached <- MVar.newEmptyMVar
     release <- MVar.newEmptyMVar
     finished <- MVar.newEmptyMVar
     let held =
             fs
-                { FS.syncFile = \file -> do
-                    n <- IORef.atomicModifyIORef' count (\i -> let j = i + 1 in (j, j))
-                    when (n == 6) (MVar.putMVar reached () >> MVar.takeMVar release)
+                { FS.openFile = \path mode -> do
+                    file <- FS.openFile fs path mode
+                    IORef.modifyIORef' paths ((file, path) :)
+                    pure file
+                , FS.closeFile = \file -> do
+                    IORef.modifyIORef' paths (filter ((/= file) . fst))
+                    FS.closeFile fs file
+                , FS.syncFile = \file -> do
+                    path <- lookup file <$> IORef.readIORef paths
+                    when (path == Just (foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "0000000000000014", "state.dat"]))) (MVar.putMVar reached () >> MVar.takeMVar release)
                     FS.syncFile fs file
                 }
     bracket
@@ -467,6 +692,67 @@ testBarrier = do
             MVar.putMVar release ()
             result <- Timeout.timeout 5000000 (MVar.readMVar finished)
             check "replay completes after final Cell sync" (case result of Just (Right summary) -> Startup.persisted summary == WSID 3; _ -> False)
+            case result of
+                Just (Right summary) -> do
+                    forM_ [(10, 1, "updated A"), (20, 0, "initial B")] $ \(suid, version, bytes) -> do
+                        descriptor <- maybe (fail "missing recovered binding") pure (Catalog.retainedLookup suid (Startup.catalog summary))
+                        bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                        value <- Cell.open fs bound
+                        check "final Cell contents" (Cell.snapshotVersion value == version && Cell.snapshotBytes value == bytes)
+                _ -> fail "recovery did not complete"
+        )
+
+testPartialWorkerStartup :: IO ()
+testPartialWorkerStartup = do
+    (fs, _) <- Simulated.newSimulatedFS
+    started <- MVar.newEmptyMVar
+    finished <- MVar.newEmptyMVar
+    blocked <- MVar.newEmptyMVar
+    let worker = Service.Worker "partial startup" ((MVar.putMVar started () >> MVar.takeMVar blocked) `finally` MVar.putMVar finished ())
+        lockPath = FS.root FS.</> either error id (FS.fileName "db.lock")
+    FS.withExclusiveLock fs lockPath $ \_ -> do
+        outcome <- try (startWorkersWith [worker] (MVar.takeMVar started >> fail "partial launch failure")) :: IO (Either SomeException [(ThreadId, MVar.MVar (Either SomeException ()))])
+        done <- MVar.tryReadMVar finished
+        check "partial worker launch joined before ownership release" (either (const True) (const False) outcome && done == Just ())
+    FS.withExclusiveLock fs lockPath (const (pure ()))
+
+testCancelledStartup :: IO ()
+testCancelledStartup = do
+    (fs, _) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    history fs (Startup.catalog created)
+    paths <- IORef.newIORef []
+    reached <- MVar.newEmptyMVar
+    blocked <- MVar.newEmptyMVar
+    finished <- MVar.newEmptyMVar
+    let targetPath = foldl (FS.</>) FS.root (map (either error id . FS.fileName) ["su", "0000000000000014", "state.dat"])
+        held =
+            fs
+                { FS.openFile = \path mode -> do
+                    file <- FS.openFile fs path mode
+                    IORef.modifyIORef' paths ((file, path) :)
+                    pure file
+                , FS.closeFile = \file -> do
+                    IORef.modifyIORef' paths (filter ((/= file) . fst))
+                    FS.closeFile fs file
+                , FS.syncFile = \file -> do
+                    path <- lookup file <$> IORef.readIORef paths
+                    when (path == Just targetPath) (MVar.putMVar reached () >> MVar.takeMVar blocked)
+                    FS.syncFile fs file
+                }
+    bracket
+        (forkFinally (Startup.open held walDir WAL.defaultConfig pid) (MVar.putMVar finished))
+        (\thread -> killThread thread >> MVar.readMVar finished >> pure ())
+        ( \thread -> do
+            entered <- Timeout.timeout 5000000 (MVar.takeMVar reached)
+            check "cancel test reached final Cell sync" (entered == Just ())
+            killThread thread
+            stopped <- Timeout.timeout 5000000 (MVar.readMVar finished)
+            check "cancelled startup ended before restart" (case stopped of Just (Left _) -> True; _ -> False)
+            scan <- Metadata.inspectReclamation fs
+            check "cancelled startup does not force frontier" (Metadata.scanCovered scan == WSID 0)
+            recovered <- Startup.open fs walDir WAL.defaultConfig pid
+            check "lock reacquired after cancelled startup" (Startup.persisted recovered == WSID 3)
         )
 
 testCreationMismatch :: IO ()
@@ -482,9 +768,29 @@ testCreationMismatch = do
         result <- WAL.submit wal 10 (const bytes) (const (pure ()))
         check "mismatched DATA admitted" (result == WAL.Submitted (WSID 4))
         durable wal (WSID 4)
-    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
+    failed <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
     scan <- Metadata.inspectReclamation fs
-    check "creation mismatch blocks frontier" (either (const True) (const False) failed && Metadata.scanCovered scan == WSID 3)
+    check "creation mismatch blocks frontier" (case failed of Left (Startup.StartupError "Cell creation WSID mismatch") -> Metadata.scanCovered scan == WSID 3; _ -> False)
+
+testContradictoryDelete :: IO ()
+testContradictoryDelete = do
+    (fs, _) <- Simulated.newSimulatedFS
+    created <- Startup.create fs walDir WAL.defaultConfig pid identity
+    let initial = Startup.catalog created
+    createA <- right (Catalog.prepareCreate 10 1 1 "A" initial)
+    (a, rootA, _) <- right (Catalog.materialize (WSID 1) createA)
+    deleteA <- right (Catalog.prepareDelete 10 rootA)
+    (deletion, _, _) <- right (Catalog.materialize (WSID 2) deleteA)
+    createB <- right (Catalog.prepareCreate 20 1 1 "B" initial)
+    (b, _, _) <- right (Catalog.materialize (WSID 3) createB)
+    withWal fs $ \wal -> do
+        forM_ [(10, a, WSID 1), (10, deletion, WSID 2), (20, b, WSID 3)] $ \(suid, bytes, wsid) -> do
+            submitted <- WAL.submit wal suid (const bytes) (const (pure ()))
+            check "contradictory record admitted" (submitted == WAL.Submitted wsid)
+        durable wal (WSID 3)
+    result <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    scan <- Metadata.inspectReclamation fs
+    check "missing tombstone rejects contradictory history" (case result of Left (Startup.StartupError "missing catalog binding") -> Metadata.scanCovered scan == WSID 0; _ -> False)
 
 testSeveralUpdates :: IO ()
 testSeveralUpdates = do

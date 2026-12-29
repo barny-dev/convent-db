@@ -111,6 +111,8 @@ must provision the database root and make its parent directory entry durable
 before creation. Both calls require the same dedicated relative WAL directory,
 which must not overlap database-owned paths, and an injected PID source;
 creation also requires a fresh 16-byte identity source.
+Creation reports `DatabaseAlreadyExists` for a valid installed bootstrap;
+an incomplete nonempty root and a malformed bootstrap produce distinct errors.
 
 Startup applies captured catalog lifecycle images in WAL order, restores each
 affected Cell behind the whole-span barrier, and allows WAL to persist the

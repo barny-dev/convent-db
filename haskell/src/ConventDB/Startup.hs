@@ -27,13 +27,14 @@ import ConventDB.WSID (WSID)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.IORef qualified as IORef
+import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Word (Word64)
 
-data StartupError = DatabaseInUse | StartupError String deriving (Eq, Show)
+data StartupError = DatabaseInUse | DatabaseAlreadyExists | StartupError String deriving (Eq, Show)
 instance Exception StartupError
 
 data Summary = Summary
@@ -69,7 +70,10 @@ create :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> IO Sum
 create fs walDir config pid identitySource = withOwnership fs pid $ do
     validateWalDirectory walDir
     names <- FS.listDirectory fs FS.root
-    unless (names == [component "db.lock"]) (throwIO (StartupError "database root is not empty"))
+    when (component "bootstrap.dat" `elem` names) $ do
+        _ <- Metadata.readBootstrap fs
+        throwIO DatabaseAlreadyExists
+    unless (names == [component "db.lock"]) (throwIO (StartupError "incomplete database creation"))
     ident <- identitySource >>= either throwIO pure . Metadata.identity
     CatalogStore.initialize fs
     FS.createDirectory fs (atRoot "su")
@@ -90,7 +94,7 @@ validateWalDirectory :: Path -> IO ()
 validateWalDirectory directory = case FS.pathComponents directory of
     [] -> throwIO (StartupError "WAL directory must not be the database root")
     first : _ ->
-        when (FS.fileNameString first `elem` ["db.lock", "catalog", "su", "bootstrap.dat", "reclamation.dat"]) $
+        when (FS.fileNameString first `elem` ["db.lock", "catalog", "su", "bootstrap.dat", "reclamation.dat"] || any (`isPrefixOf` FS.fileNameString first) ["bootstrap.dat.tmp.", "reclamation.dat.tmp."]) $
             throwIO (StartupError "WAL directory overlaps a database structure")
 
 data Event = Initial !WSID !ByteString | Update !WSID !ByteString | Removal !WSID
@@ -160,7 +164,6 @@ restoreUnit fs ident root (suid, History captured reversedEvents) = do
     descriptor <- case (captured, current) of
         (Just old, Just now) | sameBinding old now -> pure now
         (Just _, Just _) -> throwIO (StartupError "catalog binding changed during replay")
-        (Just old, Nothing) | any isRemoval events -> pure old
         (Nothing, Just now) -> pure now
         _ -> throwIO (StartupError "missing catalog binding")
     case (current, reverse events) of
@@ -174,8 +177,6 @@ restoreUnit fs ident root (suid, History captured reversedEvents) = do
     snapshot <- validate (Cell.startup bound baseline decoded)
     when hasImage (Cell.install fs bound snapshot)
   where
-    isRemoval (Removal _) = True
-    isRemoval _ = False
     isImage (Initial _ _) = True
     isImage (Update _ _) = True
     isImage _ = False
