@@ -101,3 +101,22 @@ caller's responsibilities.
 The filesystem interface exposes `syncDirectory` for retrying a namespace barrier
 when a directory was created but its original parent synchronization failed.
 The simulated backend models that as an operation boundary, not a torn write.
+
+### Startup and Cell recovery
+
+`ConventDB.Startup` provides separate, lock-scoped `create` and `open`
+operations. Both return an immutable recovery summary after releasing the
+lock; neither exposes a running database or starts WAL workers. The caller
+must provision the database root and make its parent directory entry durable
+before creation. Both calls require the same dedicated relative WAL directory,
+which must not overlap database-owned paths, and an injected PID source;
+creation also requires a fresh 16-byte identity source.
+
+Startup applies captured catalog lifecycle images in WAL order, restores each
+affected Cell behind the whole-span barrier, and allows WAL to persist the
+recovered frontier only after all required effects are durable. Once the
+frontier is known, startup retries eligible Cell tombstone cleanup before
+returning. A failed operation requires another open attempt: cleanup can fail
+after the frontier has advanced. The lock file is retained. A general runtime
+supervisor, ordinary database operations, and background cleanup remain future
+integration work.
