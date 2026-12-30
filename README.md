@@ -1,27 +1,34 @@
 # ConventDB
 
-Implementations are organized by language:
+## Last update
 
-- [Haskell](haskell/) — proof-of-concept implementation.
+`2026-12-30T06:32:05+01:00`
 
-## Running Haskell CI
+ConventDB is a database designed for the Convent chat platform. Its Haskell
+implementation is an experimental storage engine, exploring how to recover
+independent pieces of state consistently after a crash.
 
-The six GHC build/test jobs and the separate Haskell style job run automatically
-on pull requests and pushes to `master`.
-For a development branch without a PR, select **Actions → Haskell → Run workflow**
-and choose the branch, or use the ChatGPT GitHub connector as follows.
+A **Cell** holds one opaque byte string. A change receives a write sequence ID
+(WSID) when admitted, and its record is appended to a **write-ahead log** (WAL).
+In the intended protocol, admission, log durability, visibility to reads and
+read durability are distinct milestones: a write is not visible merely because
+it was admitted, and a durable log record need not yet have been installed in
+the Cell's state file. If a crash happens between those last two events,
+recovery can replay the retained record and install the value. The log must be
+retained until the corresponding state is safely durable and reclamation permits
+its removal.
 
-1. Resolve the development branch head with `fetch_commit`. The commit must
-   include the workflow with the `ci-run/**` push filter.
-2. Use `create_branch` to point `ci-run/<topic>` at that SHA. For later
-   commits, fast-forward the same CI branch with `update_ref`, supplying its
-   previous head as `expected_sha` and leaving `force` off. After a rebase,
-   use a fresh CI branch name if a fast-forward is impossible.
-3. Look up the commit with `fetch_commit_workflow_runs` and `event: push`.
-   Inspect the Haskell run with `fetch_workflow_run_jobs` and
-   `fetch_workflow_job_logs`. Moving a ref to its existing SHA does not
-   start another run. Use `rerun_workflow_job` to retry an individual job.
+The repository implements filesystem, metadata, WAL, catalog and Cell
+components, and a startup recovery coordinator. It does **not** yet expose a
+running database API: create and open return a recovery summary and release the
+lock. The broader runtime and scheduling described in the design remain work
+in progress.
 
-Keep development commits on the original branch. The CI branch is only a
-pointer to the commit to test. Open the PR from the original branch to
-avoid running both push and PR jobs on each update.
+- [Design and specification reading order](docs/README.md)
+- [Build and test the Haskell implementation](haskell/README.md)
+- Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through
+  [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs),
+  [catalog persistence](haskell/src/ConventDB/Catalog/Store.hs) and
+  [Cell recovery](haskell/src/ConventDB/Cell/Recovery.hs). The
+  [testDataAlone test](haskell/test/startup/Main.hs) checks that a durable DATA
+  record restores a missing or corrupt Cell state file on reopen.
