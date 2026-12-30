@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T07:59:22+01:00`
+`2026-12-30T09:15:27+01:00`
 
 These component-level obligations apply to callers building a runtime. They do not imply that the integrated runtime exists.
 
@@ -125,21 +125,26 @@ lost acknowledgment after durable bootstrap and recovery of the identity.
 `testLinux` creates and reopens on Linux. Native contention, owner death, PID
 handling and cross-process ownership still need coverage.
 
-`testBarrier` checks that P waits for the final Cell sync, ownership blocks
-access during replay, and the final state and frontier are correct.
+`testBarrier` checks that P waits for the final Cell sync, a competing open is
+rejected during replay, and the final state and frontier are correct. Empty
+creation and reopen compare reclamation-file bytes at P=0, demonstrating that
+this empty startup span does not duplicate metadata persistence.
 `testRepeatedCrashes` exercises simulated power loss before and after forced
-metadata persistence and resumed increasing WSIDs. Native power-loss and
+metadata persistence and resumed increasing WSIDs. Startup cancellation and
+the test harness's partial worker launch and cancellation during joining are
+also exercised; these do not establish live runtime supervision. Native power-loss and
 live runtime access-gating and scheduling still need validation.
 
 ### WAL recovery and retirement
 
 The [WAL tests](../test/wal/Main.hs) check that unsupported-header preflight
 preserves contents, pure `replaySpan` rejects unknown tags, a P-only high-water
-mark survives, process-crash stabilization survives a subsequent simulated
+mark and append target survive, process-crash stabilization survives a subsequent simulated
 power loss, and interrupted cleanup can be repeated. Integrated preflight
 nonmutation for an unknown replay tag still needs explicit verification. Also
-verify physical discovery independently of P and empty-span D = P without a
-duplicate startup entry. For cleanup, verify the full ordering: stabilization
+verify physical discovery independently of P and an integrated nonzero-P restart
+with unchanged metadata bytes. Metadata component tests establish that forcing
+an equal nonzero frontier is a no-op. For cleanup, verify the full ordering: stabilization
 before disposal, rejected successors highest first, final rejected-tail
 truncation, and excluded prefix oldest first. These component simulations do not
 prove every ordering or physical persistence outcome.
@@ -147,7 +152,8 @@ prove every ordering or physical persistence outcome.
 WAL tests also cover strict Q equality blocking retirement, persisted-frontier
 and reader gates, and oldest-first retirement. Verify the complete H = P = Q
 case and rechecking after Q advances, subject to all other prerequisites.
-Verify queue release follows R independently of metadata persistence, and that
+WAL component tests also exercise reclamation and metadata ordering, failure wakeups
+and worker termination. Further verify queue release follows R independently of metadata persistence, and that
 initial and subsequent cleanup checks reach both consumers without missed
 wakeups. Clear coalescing flags before eligibility checks; publication must not
 block on a full notification queue, and other prerequisite changes must also
