@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T07:59:22+01:00`
+`2026-12-30T08:00:40+01:00`
 
 The [Cell specification](../../docs/specs/convent-db-cell-spec.md) defines the language-independent design. These notes describe obligations of callers of the Haskell implementation. Shared startup, filesystem and runtime obligations are in the [engineering notes](engineering.md).
 
@@ -38,7 +38,7 @@ completed file WSID and catalog CREATE completion for `restore`. A
 frame using `WAL.entryContent`, then decode common content and the Cell body.
 Keep reads blocked during lost-state restoration until required eligible
 publication has caught up through the previously available state. Preserve any
-admitted deletion cutoff across reconstruction. Runtime reclamation, exclusive removal, lifecycle routing and worker scheduling remain the caller's responsibilities. Startup recovery and eligible tombstone cleanup are wired as described below.
+admitted deletion cutoff across reconstruction. Runtime reclamation, exclusive removal, lifecycle routing and worker scheduling remain the caller's responsibilities. Startup recovery and eligible tombstone cleanup are wired as described in the [startup notes](engineering.md#startup-and-recovery).
 
 ## Evidence
 
