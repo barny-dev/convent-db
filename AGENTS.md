@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T09:15:27+01:00`
+`2026-12-30T09:35:39+01:00`
 
 ## Scope and design authority
 
@@ -67,6 +67,7 @@ retrofit unrelated files merely to add one.
 Preserve normative specification content unless a specification change is
 explicitly authorized by the human. Do not casually rewrite specifications in
 implementation PRs. Update the timestamp of every edited maintained document.
+Never publish secrets or sensitive material in the repository or public PR discussion.
 
 Use relative links within the repository. Check link targets and fragments, and
 update references when moving or renaming content. Verify links after edits.
