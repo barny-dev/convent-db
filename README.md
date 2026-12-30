@@ -2,21 +2,25 @@
 
 ## Last update
 
-`2026-12-30T06:32:05+01:00`
+`2026-12-30T07:24:02+01:00`
 
 ConventDB is a database designed for the Convent chat platform. Its Haskell
 implementation is an experimental storage engine, exploring how to recover
 independent pieces of state consistently after a crash.
 
-A **Cell** holds one opaque byte string. A change receives a write sequence ID
-(WSID) when admitted, and its record is appended to a **write-ahead log** (WAL).
-In the intended protocol, admission, log durability, visibility to reads and
-read durability are distinct milestones: a write is not visible merely because
-it was admitted, and a durable log record need not yet have been installed in
-the Cell's state file. If a crash happens between those last two events,
-recovery can replay the retained record and install the value. The log must be
-retained until the corresponding state is safely durable and reclamation permits
-its removal.
+A **Cell** holds one opaque byte string. A change is admitted by staging an
+immutable record with a database-wide **WAL sequence ID** (WSID). The
+**write-ahead log** (WAL) makes a contiguous global prefix of those records
+durable. Admission, WAL durability, read availability and read durability are
+separate milestones: a change becomes available to reads only after its WAL is
+durable and its unit is ready in the required order. Ordinary processing makes
+the complete logical state durable after it becomes visible. Different storage
+units can advance independently, while WAL ordering and reclamation are global.
+
+If a crash occurs after WAL durability but before durable Cell state installation,
+startup can replay the retained record and reinstall the value. It persists the
+reclamation frontier only after the whole recovered span is durable; physical log
+removal also depends on the applicable reclamation permits.
 
 The repository implements filesystem, metadata, WAL, catalog and Cell
 components, and a startup recovery coordinator. It does **not** yet expose a
