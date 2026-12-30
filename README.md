@@ -2,37 +2,43 @@
 
 ## Last update
 
-`2026-12-30T07:24:02+01:00`
+`2026-12-30T07:59:22+01:00`
 
-ConventDB is a database designed for the Convent chat platform. Its Haskell
-implementation is an experimental storage engine, exploring how to recover
-independent pieces of state consistently after a crash.
+ConventDB is a simple, specification-driven database built as a personal exploration of database internals and agentic software development.
 
-A **Cell** holds one opaque byte string. A change is admitted by staging an
-immutable record with a database-wide **WAL sequence ID** (WSID). The
-**write-ahead log** (WAL) makes a contiguous global prefix of those records
-durable. Admission, WAL durability, read availability and read durability are
-separate milestones: a change becomes available to reads only after its WAL is
-durable and its unit is ready in the required order. Ordinary processing makes
-the complete logical state durable after it becomes visible. Different storage
-units can advance independently, while WAL ordering and reclamation are global.
+The project follows a [specification-first approach](docs/README.md), defining the database's behavior, invariants and persistence protocols independently of any particular implementation language.
 
-If a crash occurs after WAL durability but before durable Cell state installation,
-startup can replay the retained record and reinstall the value. It persists the
-reclamation frontier only after the whole recovered span is durable; physical log
-removal also depends on the applicable reclamation permits.
+Its primary goal is to explore the techniques and trade-offs involved in building a database from scratch, including concurrency control, write-ahead logging, durable storage, crash recovery and data organization.
 
-The repository implements filesystem, metadata, WAL, catalog and Cell
-components, and a startup recovery coordinator. It does **not** yet expose a
-running database API: create and open return a recovery summary and release the
-lock. The broader runtime and scheduling described in the design remain work
-in progress.
+The implementation is agent-driven. Architectural decisions and specifications remain under human direction, while AI agents carry out implementation, testing and independent code review. The project also explores how to structure this collaboration to produce reliable, maintainable software with complex correctness requirements.
 
-- [Design and specification reading order](docs/README.md)
-- [Build and test the Haskell implementation](haskell/README.md)
-- Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through
-  [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs),
-  [catalog persistence](haskell/src/ConventDB/Catalog/Store.hs) and
-  [Cell recovery](haskell/src/ConventDB/Cell/Recovery.hs). The
-  [testDataAlone test](haskell/test/startup/Main.hs) checks that a durable DATA
-  record restores a missing or corrupt Cell state file on reopen.
+A longer-term ambition is for ConventDB to serve as the storage backend for **Convent**, an envisioned messaging and chat platform.
+
+The first implementation is being developed in [**Haskell**](haskell/README.md).
+
+## Architecture
+
+A storage unit is an individual piece of database state; its storage type defines its data and behavior. The catalog has a special role: it tracks unit descriptors and lifecycle changes. Different storage types share the database's ordering and durability contracts while providing their own state and recovery rules.
+
+A change is admitted by staging an immutable record with a database-wide **WAL sequence ID** (WSID). The **write-ahead log** (WAL) makes a contiguous global prefix of records durable. Admission, WAL durability, read availability and read durability are separate milestones. A change becomes available to reads only after its WAL is durable and its unit is ready in the required order. Ordinary processing makes the complete logical unit state durable after it becomes visible. Units can progress independently, while WAL ordering and reclamation are global.
+
+For example, a crash may occur after a change is durable in the WAL but before its unit's state is durably installed. Startup uses retained log records and type-specific recovery rules to restore the state. It persists the reclamation frontier only after the whole recovered span is durable; physical log removal also depends on the applicable reclamation permits. See the [core specification](docs/specs/convent-db-core-spec.md) and [WAL guide](docs/specs/convent-db-wal-implementation-spec.md).
+
+## Development methodology
+
+The human directs architecture, chooses trade-offs and approves specification decisions. Agents can question assumptions and help draft specifications. A scoped implementation assignment translates agreed contracts into code and tests; a separate reviewer checks the current pull request against specifications, code, tests and CI. Findings lead to targeted corrections and re-review, and unresolved design questions return to the human. This process explores how to coordinate agent-driven work on software with demanding correctness requirements.
+
+## Implementation status
+
+The design covers more than the code currently provides. The Haskell implementation contains filesystem, metadata, WAL, catalog and storage components, plus integrated startup recovery. Create and open return recovery summaries after releasing the lock; a live database API, runtime supervision and scheduling are still in progress.
+
+User storage types currently include:
+
+- [Cell](docs/specs/convent-db-cell-spec.md): implemented; one versioned opaque byte string per unit.
+- [Sequence](docs/specs/convent-db-sequence-spec.md): specified and planned; append-only, offset-indexed entries.
+
+## Exploring the repository
+
+- Start with the [design reading order](docs/README.md) for the public specification snapshots.
+- [Build and test the Haskell implementation](haskell/README.md), including a cross-component startup recovery tour.
+- Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs) and its whole-span barrier for a common protocol example.

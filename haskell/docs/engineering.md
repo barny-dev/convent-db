@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T07:24:02+01:00`
+`2026-12-30T07:59:22+01:00`
 
 These component-level obligations apply to callers building a runtime. They do not imply that the integrated runtime exists.
 
@@ -54,45 +54,9 @@ Runtime unit initialization, deletion, read durability and scheduling are integr
 
 ### Cell component
 
-`ConventDB.Cell.Codec` binds a validated Cell descriptor to the database identity
-and owns the v1 CREATE, DATA and state-file encodings. `Cell.State` models the
-admission and publication turn; `Cell.Store` performs complete-file I/O; and
-`Cell.Recovery` provides separate startup redo and runtime reconstruction.
+See the [Cell implementation notes](cell.md) for type-specific API contracts and recovery evidence.
 
-The caller serializes each Cell's admission, deletion, publication and file jobs.
-Prepare a write before WAL submission, discard it if submission is rejected or
-must wait, and commit its assigned WSID before releasing that admission turn. `planContent`
-returns complete common DATA content, ready for the WAL builder.
-Protect a successful submission and state installation from asynchronous
-cancellation. The supplied publication boundary must include WAL durability and
-catalog CREATE readiness. Keep the deletion gate shared with the catalog: closing
-it prevents new access but does not discard earlier pending or file work. Preserve
-owned read snapshots held before deletion.
-
-File installation is serialized by the caller using `selectInstall` and
-`completeInstall`. On required persistence failure or an uncertain outcome, the
-supervisor must stop database execution: do not report progress, accept new
-ordinary work, or turn admitted work into a rejection. `failInstall` only clears
-bookkeeping for safely aborted jobs or isolated test/recovery bookkeeping; it
-does not authorize live retry. Namespace retries remain available after restart.
-A selected WSID is not reportable until the caller confirms catalog CREATE
-persistence. Startup recovery instead folds every captured input, installs the
-final state without ordinary receipts, and participates in the whole-span
-barrier. Before runtime reconstruction the caller pauses admission and obtains
-protected decoded inputs through the retained last admission handle. Finish or
-abort any in-flight file job before restoring the state, and retain the last
-completed file WSID and catalog CREATE completion for `restore`. A
-`WAL.Entry.entryFrame` contains framed bytes, not a Cell DATA body: decode the
-frame using `WAL.entryContent`, then decode common content and the Cell body.
-Keep reads blocked during lost-state restoration until required eligible
-publication has caught up through the previously available state. Preserve any
-admitted deletion cutoff across reconstruction. Runtime reclamation, exclusive removal, lifecycle routing and worker scheduling remain the caller's responsibilities. Startup recovery and eligible tombstone cleanup are wired as described below.
-
-The filesystem interface exposes `syncDirectory` for retrying a namespace barrier
-when a directory was created but its original parent synchronization failed.
-The simulated backend models that as an operation boundary, not a torn write.
-
-### Startup and Cell recovery
+### Startup and recovery
 
 `ConventDB.Startup` provides separate, lock-scoped `create` and `open`
 operations. Both return an immutable recovery summary after releasing the
@@ -191,8 +155,7 @@ trigger checks.
 
 ### Cell, catalog and runtime
 
-[Cell tests](../test/cell/Main.hs) cover exact reopen after installing a shorter
-value on both simulated and Linux filesystems. Startup `testDelete` covers
+[Cell component evidence](cell.md#evidence) includes reopen after a shorter installation. Startup `testDelete` covers
 eligible removal, equality, failure and crash retry, physical removal and
 idempotence; `testReuse` exercises reuse. Live runtime cleanup still needs
 integration and verification of durable tombstones, exclusive access, durable
