@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T07:59:22+01:00`
+`2026-12-30T09:15:27+01:00`
 
 ConventDB is a simple, specification-driven database built as a personal exploration of database internals and agentic software development.
 
@@ -30,15 +30,15 @@ The human directs architecture, chooses trade-offs and approves specification de
 
 ## Implementation status
 
-The design covers more than the code currently provides. The Haskell implementation contains filesystem, metadata, WAL, catalog and storage components, plus integrated startup recovery. Create and open return recovery summaries after releasing the lock; a live database API, runtime supervision and scheduling are still in progress.
+The Haskell implementation is a buildable, testable collection of filesystem, metadata, WAL, catalog and storage components with integrated startup recovery. Create and open return recovery summaries after releasing the lock. There is no live database runtime, unified read/write API, external request handling, standalone server or CLI, or runtime supervision and scheduling integration yet. Components can be exercised programmatically or through their tests.
 
 User storage types currently include:
 
-- [Cell](docs/specs/convent-db-cell-spec.md): implemented; one versioned opaque byte string per unit.
-- [Sequence](docs/specs/convent-db-sequence-spec.md): specified and planned; append-only, offset-indexed entries.
+- [Cell](docs/specs/convent-db-cell-spec.md): component implemented; ordinary live runtime is not.
+- [Sequence](docs/specs/convent-db-sequence-spec.md): partially specified and planned, not implemented; recovery and persistence design remains open.
 
 ## Exploring the repository
 
-- Start with the [design reading order](docs/README.md) for the public specification snapshots.
+- Start with the [design reading order](docs/README.md) for the specifications.
 - [Build and test the Haskell implementation](haskell/README.md), including a cross-component startup recovery tour.
 - Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs) and its whole-span barrier for a common protocol example.

@@ -2,15 +2,15 @@
 
 ## Last update
 
-`2026-12-30T08:21:24+01:00`
+`2026-12-30T09:35:39+01:00`
 
 ## Scope and design authority
 
 Before implementing or reviewing, read the applicable repository and subtree
 instructions, relevant design sources, and the current code and tests.
-Start with the [design index](docs/README.md) and its public snapshots. They
-must be usable without privileged access. If a necessary authoritative revision
-is unavailable, identify the specific uncertainty instead of guessing.
+Start with the [design index](docs/README.md) and the specifications in
+`docs/specs/`. If a necessary decision is missing or ambiguous, identify the
+specific uncertainty for human resolution instead of guessing.
 
 The project is specification-first. Human decisions direct the design; distinguish
 questions and proposals from specified behavior and implemented capabilities.
@@ -23,11 +23,10 @@ code. Report discrepancies with evidence from both the design and implementation
   architecture, development methodology, high-level progress and entry points.
   Keep it accessible and retain the aims of exploring database internals and
   agentic development, with Convent as a possible future use.
-- [docs/README.md](docs/README.md) indexes the design, reading order, snapshot
-  provenance and refresh procedure. [docs/specs/](docs/specs/) holds dated
-  public copies of externally maintained specifications and implementation guides.
+- [docs/README.md](docs/README.md) indexes the design and reading order.
+  [docs/specs/](docs/specs/) holds specifications and implementation guides.
   Put language-independent behavior and storage-type semantics in general design
-  sources; recognize that upstream implementation guides are also published here.
+  sources; keep implementation-specific contracts in their guides.
 - `<language>/README.md` covers building, testing, shared responsibilities,
   links from design to code and tests, integration boundaries and maturity.
   Keep general walkthroughs database-wide. Both general READMEs should present
@@ -65,16 +64,13 @@ Newly created or edited maintained Markdown, including this file, must have a
 as an ISO 8601 timestamp with timezone offset. Do not use dummy timestamps or
 retrofit unrelated files merely to add one.
 
-Do not hand-edit snapshots in ordinary PRs. For an authorized refresh, preserve
-the upstream basename, content and timestamp for unchanged copies; compare the
-copy with its source and check it is suitable for publication. Document any
-authorized public adaptation and its original revision in the design index, and
-date the adapted copy accurately. Preserve the existing index's account of the
-Haskell metadata guide's link adaptation when refreshing it. Never publish
-sensitive material.
+Preserve normative specification content unless a specification change is
+explicitly authorized by the human. Do not casually rewrite specifications in
+implementation PRs. Update the timestamp of every edited maintained document.
+Never publish secrets or sensitive material in the repository or public PR discussion.
 
 Use relative links within the repository. Check link targets and fragments, and
-update references when moving or renaming content. Verify links after refreshes.
+update references when moving or renaming content. Verify links after edits.
 
 ## Code Review Rules
 
