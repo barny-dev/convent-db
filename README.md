@@ -1,27 +1,44 @@
 # ConventDB
 
-Implementations are organized by language:
+## Last update
 
-- [Haskell](haskell/) — proof-of-concept implementation.
+`2026-12-30T07:59:22+01:00`
 
-## Running Haskell CI
+ConventDB is a simple, specification-driven database built as a personal exploration of database internals and agentic software development.
 
-The six GHC build/test jobs and the separate Haskell style job run automatically
-on pull requests and pushes to `master`.
-For a development branch without a PR, select **Actions → Haskell → Run workflow**
-and choose the branch, or use the ChatGPT GitHub connector as follows.
+The project follows a [specification-first approach](docs/README.md), defining the database's behavior, invariants and persistence protocols independently of any particular implementation language.
 
-1. Resolve the development branch head with `fetch_commit`. The commit must
-   include the workflow with the `ci-run/**` push filter.
-2. Use `create_branch` to point `ci-run/<topic>` at that SHA. For later
-   commits, fast-forward the same CI branch with `update_ref`, supplying its
-   previous head as `expected_sha` and leaving `force` off. After a rebase,
-   use a fresh CI branch name if a fast-forward is impossible.
-3. Look up the commit with `fetch_commit_workflow_runs` and `event: push`.
-   Inspect the Haskell run with `fetch_workflow_run_jobs` and
-   `fetch_workflow_job_logs`. Moving a ref to its existing SHA does not
-   start another run. Use `rerun_workflow_job` to retry an individual job.
+Its primary goal is to explore the techniques and trade-offs involved in building a database from scratch, including concurrency control, write-ahead logging, durable storage, crash recovery and data organization.
 
-Keep development commits on the original branch. The CI branch is only a
-pointer to the commit to test. Open the PR from the original branch to
-avoid running both push and PR jobs on each update.
+The implementation is agent-driven. Architectural decisions and specifications remain under human direction, while AI agents carry out implementation, testing and independent code review. The project also explores how to structure this collaboration to produce reliable, maintainable software with complex correctness requirements.
+
+A longer-term ambition is for ConventDB to serve as the storage backend for **Convent**, an envisioned messaging and chat platform.
+
+The first implementation is being developed in [**Haskell**](haskell/README.md).
+
+## Architecture
+
+A storage unit is an individual piece of database state; its storage type defines its data and behavior. The catalog has a special role: it tracks unit descriptors and lifecycle changes. Different storage types share the database's ordering and durability contracts while providing their own state and recovery rules.
+
+A change is admitted by staging an immutable record with a database-wide **WAL sequence ID** (WSID). The **write-ahead log** (WAL) makes a contiguous global prefix of records durable. Admission, WAL durability, read availability and read durability are separate milestones. A change becomes available to reads only after its WAL is durable and its unit is ready in the required order. Ordinary processing makes the complete logical unit state durable after it becomes visible. Units can progress independently, while WAL ordering and reclamation are global.
+
+For example, a crash may occur after a change is durable in the WAL but before its unit's state is durably installed. Startup uses retained log records and type-specific recovery rules to restore the state. It persists the reclamation frontier only after the whole recovered span is durable; physical log removal also depends on the applicable reclamation permits. See the [core specification](docs/specs/convent-db-core-spec.md) and [WAL guide](docs/specs/convent-db-wal-implementation-spec.md).
+
+## Development methodology
+
+The human directs architecture, chooses trade-offs and approves specification decisions. Agents can question assumptions and help draft specifications. A scoped implementation assignment translates agreed contracts into code and tests; a separate reviewer checks the current pull request against specifications, code, tests and CI. Findings lead to targeted corrections and re-review, and unresolved design questions return to the human. This process explores how to coordinate agent-driven work on software with demanding correctness requirements.
+
+## Implementation status
+
+The design covers more than the code currently provides. The Haskell implementation contains filesystem, metadata, WAL, catalog and storage components, plus integrated startup recovery. Create and open return recovery summaries after releasing the lock; a live database API, runtime supervision and scheduling are still in progress.
+
+User storage types currently include:
+
+- [Cell](docs/specs/convent-db-cell-spec.md): implemented; one versioned opaque byte string per unit.
+- [Sequence](docs/specs/convent-db-sequence-spec.md): specified and planned; append-only, offset-indexed entries.
+
+## Exploring the repository
+
+- Start with the [design reading order](docs/README.md) for the public specification snapshots.
+- [Build and test the Haskell implementation](haskell/README.md), including a cross-component startup recovery tour.
+- Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs) and its whole-span barrier for a common protocol example.

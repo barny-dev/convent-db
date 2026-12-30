@@ -1,0 +1,169 @@
+# Haskell engineering notes
+
+## Last update
+
+`2026-12-30T07:59:22+01:00`
+
+These component-level obligations apply to callers building a runtime. They do not imply that the integrated runtime exists.
+
+### Filesystem and WAL ownership
+
+`ConventDB.FS` uses root-relative paths, positional I/O, explicit locking and
+file synchronization. Namespace mutations include a parent-directory sync
+barrier; content writes and file-size changes require `syncFile` before claiming
+durability. A namespace mutation may already be visible when its sync fails:
+respect the operation's retry contract, including syncing the parent on an
+already completed removal. `syncDirectory` retries a failed directory barrier.
+Rename and replace require source and destination to share a parent. Callers own
+operation ordering, lock lifetime and recovery.
+
+`WAL.start` and its workers do not acquire database ownership. A live runtime
+caller must hold the ownership lock throughout startup and the service lifetime,
+start and join all workers, and only then release it. The startup-only coordinator
+below holds the lock for recovery and releases it when returning; it is not a
+live runtime.
+
+### Catalog component
+
+`ConventDB.Catalog` holds immutable admitted roots and prepares lifecycle plans.
+`Catalog.Page` validates and preserves packed images, `Storage.Content` handles
+common WAL envelopes while leaving storage payloads opaque, and `Catalog.Store`
+loads the recovered extent and persists individual lifecycle images. The caller
+must serialize catalog admission turns, validate type-owned payloads, and provide
+globally fresh SUIDs. A successful WAL submission closes the DELETE gate in its
+success hook; the caller then installs the materialized root before releasing the
+turn. Serialize all root mutations, including applying reuse eligibility, with
+preparation through installation or discard; never install a successor based on a
+stale root. Cleanup evidence may arrive asynchronously, but apply it to the latest
+root under this same protocol. Discard and revalidate a plan after a capacity wait.
+Discard a plan on rejection. Candidate WSIDs supplied by WAL must follow all
+previous admissions. Protect the handoff from asynchronous cancellation.
+
+The caller supplies a publication frontier that already accounts for WAL
+durability, lifecycle order and storage-unit readiness, and must consult the
+authoritative deletion gate at the synchronization boundary for ordinary access.
+`lookupVisible` only filters roots: during the interval after the DELETE hook
+closes the gate and before root installation it cannot enforce the cutoff alone.
+Earlier protected reads may complete, but new lookups and handle access are rejected.
+Enumeration waits for the ordered publication frontier. Reuse evidence represents a durable
+tombstone, persisted reclamation covering its DELETE, and completed exclusive,
+durable removal for that exact identity. Recovery must replay lifecycle images in
+WSID order before loading and binding the recovered catalog. File jobs must be
+WAL-durable and serialized in WSID order; their sync covers catalog effects only.
+Runtime unit initialization, deletion, read durability and scheduling are integration responsibilities. Startup implements a whole-span recovery barrier as described below.
+
+### Cell component
+
+See the [Cell implementation notes](cell.md) for type-specific API contracts and recovery evidence.
+
+### Startup and recovery
+
+`ConventDB.Startup` provides separate, lock-scoped `create` and `open`
+operations. Both return an immutable recovery summary after releasing the
+lock; neither exposes a running database or starts WAL workers. The caller
+must provision the database root and make its parent directory entry durable
+before creation. Both calls require the same dedicated relative WAL directory,
+which must not overlap database-owned paths, and an injected PID source;
+creation also requires a fresh 16-byte identity source.
+Creation reports `DatabaseAlreadyExists` for a valid installed bootstrap;
+an incomplete nonempty root and a malformed bootstrap produce distinct errors.
+
+Startup applies captured catalog lifecycle images in WAL order, restores each
+affected Cell behind the whole-span barrier, and allows WAL to persist the
+recovered frontier only after all required effects are durable. Once the
+frontier is known, startup retries eligible Cell tombstone cleanup before
+returning. A failed operation requires another open attempt: cleanup can fail
+after the frontier has advanced. The lock file is retained. A general runtime
+supervisor, ordinary database operations, and background cleanup remain future
+integration work.
+
+## Simulator boundaries and deferred validation
+
+The simulator provides `injectFault control operation occurrence fault`: it matches
+the FS record field name and counts subsequent matching calls. `restart control`
+reopens it after a crash, subject to the isolation caveat below.
+
+The simulator injects faults at operation boundaries, not within syscalls. It
+models neither torn writes, partial or spontaneous persistence, nor a namespace
+mutation separated from its directory sync. Its fault selector is global by
+operation and occurrence, not per file. Dense in-memory files and retained
+unreachable nodes limit sparse and long-running workloads. Handle errors do not
+always report their path. Passing simulated tests does not establish physical
+storage behavior.
+
+After a simulated crash, cancel and join old workers and finish cleanup before
+restart: an old worker with the same filesystem record can otherwise issue path
+operations in the new execution. Cleanup exceptions may obscure a simulated
+crash. Epoch-bound records and exception preservation remain possible follow-up
+work if a harness cannot enforce isolation.
+
+Native fault-seam or crashable-filesystem tests are still needed for positive
+short transfers, EINTR positioning, zero-progress writes, read errors versus EOF,
+partial writes followed by space exhaustion, file-sync failures, directory-sync
+failures after mutation and retrying an already completed removal. Native power
+loss validation remains needed for metadata compaction, WAL recycling and
+retirement, repeated recovery crashes and cross-file durability ordering. WAL
+files are prepared without optional physical-space reservation, so a later write
+may fail for lack of space. Previously durable WAL corruption is outside the
+current recovery scope. Cross-language interoperability needs another
+implementation to test against.
+
+## Evidence and remaining integration checks
+
+The [WAL guide](../../docs/specs/convent-db-wal-implementation-spec.md)
+defines the frontiers used below: persisted reclamation P, in-memory
+reclamation R, file highest WSID H, recovered durability D and reclaimability Q
+(the contiguous storage-unit-read-durable eligible prefix). Readers also gate
+physical retirement. Startup
+recovery is wired; the live runtime and its scheduling remain unimplemented.
+
+### Ownership and startup
+
+In [startup tests](../test/startup/Main.hs), `testLock` checks simulated
+contention preserves the PID; `testCreationFailures` checks incomplete roots,
+lost acknowledgment after durable bootstrap and recovery of the identity.
+`testLinux` creates and reopens on Linux. Native contention, owner death, PID
+handling and cross-process ownership still need coverage.
+
+`testBarrier` checks that P waits for the final Cell sync, ownership blocks
+access during replay, and the final state and frontier are correct.
+`testRepeatedCrashes` exercises simulated power loss before and after forced
+metadata persistence and resumed increasing WSIDs. Native power-loss and
+live runtime access-gating and scheduling still need validation.
+
+### WAL recovery and retirement
+
+The [WAL tests](../test/wal/Main.hs) check that unsupported-header preflight
+preserves contents, pure `replaySpan` rejects unknown tags, a P-only high-water
+mark survives, process-crash stabilization survives a subsequent simulated
+power loss, and interrupted cleanup can be repeated. Integrated preflight
+nonmutation for an unknown replay tag still needs explicit verification. Also
+verify physical discovery independently of P and empty-span D = P without a
+duplicate startup entry. For cleanup, verify the full ordering: stabilization
+before disposal, rejected successors highest first, final rejected-tail
+truncation, and excluded prefix oldest first. These component simulations do not
+prove every ordering or physical persistence outcome.
+
+WAL tests also cover strict Q equality blocking retirement, persisted-frontier
+and reader gates, and oldest-first retirement. Verify the complete H = P = Q
+case and rechecking after Q advances, subject to all other prerequisites.
+Verify queue release follows R independently of metadata persistence, and that
+initial and subsequent cleanup checks reach both consumers without missed
+wakeups. Clear coalescing flags before eligibility checks; publication must not
+block on a full notification queue, and other prerequisite changes must also
+trigger checks.
+
+### Cell, catalog and runtime
+
+[Cell component evidence](cell.md#evidence) includes reopen after a shorter installation. Startup `testDelete` covers
+eligible removal, equality, failure and crash retry, physical removal and
+idempotence; `testReuse` exercises reuse. Live runtime cleanup still needs
+integration and verification of durable tombstones, exclusive access, durable
+physical removal and exact-identity reuse gates. Integrated runtime writes,
+publication ordering and catalog and Cell reconstruction remain to be checked.
+
+Connect WAL workers and read-durability reports to a runtime supervisor and
+scheduler. Validate that persistence failure stops ordinary access, wakes
+waiters and joins workers before ownership is released, including cancellation
+and uncertain persistence outcomes. The component and startup tests do not
+establish these end-to-end live-runtime guarantees.
