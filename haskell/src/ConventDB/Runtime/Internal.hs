@@ -13,6 +13,8 @@ module ConventDB.Runtime.Internal
     , Extension (..)
     , createWith
     , openWith
+    , guarded
+    , createWithLaunchHook
     ) where
 
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
@@ -71,6 +73,10 @@ open fs directory config pid = start (Startup.withOpen fs directory config pid)
 createWith :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> ExtensionFactory -> IO Session
 createWith fs directory config pid identity = startWith (Startup.withCreate fs directory config pid identity)
 
+createWithLaunchHook :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Int -> IO ()) -> IO Session
+createWithLaunchHook fs directory config pid identity =
+    startWithHook (Startup.withCreate fs directory config pid identity) (\_ _ -> pure [])
+
 openWith :: FS f -> Path -> WAL.Config -> IO ByteString -> ExtensionFactory -> IO Session
 openWith fs directory config pid = startWith (Startup.withOpen fs directory config pid)
 
@@ -85,11 +91,14 @@ start :: OwnedStartup -> IO Session
 start startup = startWith startup (\_ _ -> pure [])
 
 startWith :: OwnedStartup -> ExtensionFactory -> IO Session
-startWith startup makeExtensions = Exception.mask $ \restore -> do
+startWith startup makeExtensions = startWithHook startup makeExtensions (const (pure ()))
+
+startWithHook :: OwnedStartup -> ExtensionFactory -> (Int -> IO ()) -> IO Session
+startWithHook startup makeExtensions afterLaunch = Exception.mask $ \restore -> do
     ready <- STM.newEmptyTMVarIO
     done <- STM.newEmptyTMVarIO
     owner <- forkIOWithUnmask $ \unmask -> do
-        result <- Exception.try (unmask (startup (runOwned ready done makeExtensions)))
+        result <- Exception.try (unmask (startup (runOwned ready done makeExtensions afterLaunch)))
         STM.atomically $ do
             void (STM.tryPutTMVar ready (const (Left (Exception.toException (userError "owner stopped before readiness"))) =<< result))
             STM.putTMVar done result
@@ -99,8 +108,8 @@ startWith startup makeExtensions = Exception.mask $ \restore -> do
     outcome <- restore (STM.atomically (STM.readTMVar ready)) `Exception.onException` abandon
     either Exception.throwIO pure outcome
 
-runOwned :: STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeException ()) -> ExtensionFactory -> Summary -> Service WAL -> IO ()
-runOwned ready done makeExtensions summary service = Exception.mask $ \restore -> do
+runOwned :: STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeException ()) -> ExtensionFactory -> (Int -> IO ()) -> Summary -> Service WAL -> IO ()
+runOwned ready done makeExtensions afterLaunch summary service = Exception.mask $ \restore -> do
     target <- STM.newTVarIO Nothing
     active <- STM.newTVarIO 0
     failed <- STM.newEmptyTMVarIO
@@ -113,6 +122,7 @@ runOwned ready done makeExtensions summary service = Exception.mask $ \restore -
             workers <- IORef.readIORef started
             forM_ workers $ \(Running tid _) -> killThread tid
             forM_ workers $ \(Running _ joined) -> void (STM.atomically (STM.readTMVar joined))
+            STM.atomically (STM.readTVar active >>= STM.check . (== 0))
         launch worker = do
             joined <- STM.newEmptyTMVarIO
             tid <- forkIOWithUnmask $ \unmask -> do
@@ -147,7 +157,13 @@ runOwned ready done makeExtensions summary service = Exception.mask $ \restore -
                 result <- STM.atomically (guarded session (STM.readTMVar joined))
                 either Exception.throwIO pure result
             STM.atomically (checkTerminal session)
-    (mapM_ launch (Service.workers service ++ concatMap extensionWorkers extra) >> restore execute) `Exception.onException` cancelStarted
+    ( do
+            forM_ (zip [1 ..] (Service.workers service ++ concatMap extensionWorkers extra)) $ \(index, worker) -> do
+                launch worker
+                restore (afterLaunch index)
+            restore execute
+        )
+        `Exception.onException` cancelStarted
 
 checkTerminal :: Session -> STM ()
 checkTerminal session = do
@@ -215,7 +231,7 @@ withUse session action = Exception.mask $ \restore -> do
 -- after submission is terminal, never converted into an ordinary rejection.
 handoff :: Session -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> (WSID -> IO ()) -> IO WAL.SubmitResult
 handoff session suid build hook install = Exception.mask $ \restore -> do
-    result <- WAL.submit (sessionWAL session) suid build hook
+    result <- WAL.submit (sessionWAL session) suid build (\wsid -> checkTerminal session >> hook wsid)
     case result of
         WAL.Submitted wsid -> do
             installed <- Exception.try (restore (install wsid))

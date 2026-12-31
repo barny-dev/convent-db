@@ -184,8 +184,11 @@ tests = do
     check "real Cell survives reopen" (Cell.snapshotBytes value == "initial")
     cancelledHandoff
     metadataSyncFailure
+    lateDescriptorFailure
     workerFailure
     extensionDrain
+    heldUserOnFailure
+    partialLaunch
     linuxProcesses
     putStrLn "runtime tests passed"
 
@@ -317,6 +320,62 @@ metadataSyncFailure = do
     summary <- Startup.open fs walDir config pid
     check "WAL recovers after metadata sync failure" (Startup.persisted summary == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog summary)))
 
+-- Descriptor close is part of shutdown, even after the data barriers pass.
+lateDescriptorFailure :: IO ()
+lateDescriptorFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    hit <- STM.newTVarIO False
+    let tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path, mode) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    let matches (_, path, mode) = FS.parent path == Just walDir && mode == FS.ReadWrite
+                        target = [entry | entry@(candidate, _, _) <- current, candidate == handle]
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter (\(candidate, _, _) -> candidate /= handle))
+                    when (any matches target) $ do
+                        STM.atomically (STM.writeTVar hit True)
+                        fail "injected WAL descriptor close failure"
+                }
+        config = WAL.defaultConfig {WAL.preparedFiles = 0}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir config pid identity
+    submitted <- MVar.newEmptyMVar
+    fixtureDone <- MVar.newEmptyMVar
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "close" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                _ <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> MVar.putMVar submitted wsid
+                wsid <- MVar.readMVar submitted
+                STM.atomically (WAL.awaitDurable wal wsid)
+                (_, root, content) <- right (Catalog.materialize wsid plan)
+                descriptor <- maybe (fail "missing close descriptor") pure (Catalog.retainedLookup 1 root)
+                bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                CatalogStore.writeLifecycle tracked 1 wsid content
+                value <- right (Cell.snapshot 0 "close")
+                Cell.install tracked bound value
+                STM.atomically (WAL.reportReadDurable wal 1 wsid)
+            )
+            (MVar.putMVar fixtureDone)
+    _ <- await "descriptor fixture admission" (MVar.readMVar submitted)
+    outcome <- await "descriptor close failure" (try (Runtime.close session) :: IO (Either SomeException ()))
+    fixture <- await "descriptor fixture completion" (MVar.takeMVar fixtureDone)
+    either (throwIO :: SomeException -> IO ()) pure fixture
+    wasHit <- STM.readTVarIO hit
+    check "late descriptor failure forbids successful close" (wasHit && case outcome of Left _ -> True; _ -> False)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "data remains available after descriptor failure" (Startup.persisted recovered == WSID 1)
+
 -- A background failure must stop the session even when nobody asks to close.
 workerFailure :: IO ()
 workerFailure = do
@@ -364,6 +423,79 @@ extensionDrain = do
     either (throwIO :: SomeException -> IO ()) pure result
     stoppedValue <- STM.readTVarIO stopped
     check "extension stop committed" stoppedValue
+
+heldUserOnFailure :: IO ()
+heldUserOnFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    failWorker <- MVar.newEmptyMVar
+    userEntered <- MVar.newEmptyMVar
+    userRelease <- MVar.newEmptyMVar
+    userDone <- MVar.newEmptyMVar
+    let worker = Service.Worker "failing-extension" (MVar.takeMVar failWorker >> fail "extension failed")
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    _ <- forkFinally (Runtime.withUse session (\_ _ -> MVar.putMVar userEntered () >> MVar.takeMVar userRelease)) (MVar.putMVar userDone)
+    await "protected user entered" (MVar.takeMVar userEntered)
+    MVar.putMVar failWorker ()
+    let observeFailure = STM.catchSTM (Runtime.readSummary session >> STM.retry) observe
+        observe :: SomeException -> STM.STM ()
+        observe _ = pure ()
+    await "extension failure" (STM.atomically observeFailure)
+    contested <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "failure retains ownership for protected users" (case contested of Left Startup.DatabaseInUse -> True; _ -> False)
+    MVar.putMVar userRelease ()
+    userResult <- await "protected user exits" (MVar.takeMVar userDone)
+    either (throwIO :: SomeException -> IO ()) pure userResult
+    result <- await "failure joins users" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "failure propagates after user exit" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
+partialLaunch :: IO ()
+partialLaunch = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    launched <- MVar.newEmptyMVar
+    launchGate <- MVar.newEmptyMVar
+    closeEntered <- MVar.newEmptyMVar
+    closeGate <- MVar.newEmptyMVar
+    done <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        lockPath = FS.root FS.</> file "db.lock"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    when (lookup handle current == Just lockPath) (MVar.putMVar closeEntered () >> MVar.takeMVar closeGate)
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                }
+        hook index = when (index == 2) (MVar.putMVar launched () >> MVar.takeMVar launchGate)
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    opener <- forkFinally (Runtime.createWithLaunchHook tracked walDir WAL.defaultConfig pid identity hook) (MVar.putMVar done)
+    await "partial launch" (MVar.takeMVar launched)
+    early <- MVar.tryReadMVar done
+    check "no handle before all workers launch" (isNothing early)
+    killThread opener
+    await "partial launch lock finalizer" (MVar.takeMVar closeEntered)
+    contention <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "partial launch retains lock through finalizer" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
+    MVar.putMVar closeGate ()
+    result <- await "cancelled partial launch" (MVar.takeMVar done)
+    check "partial launch cancellation is surfaced" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    (second, _) <- Simulated.newSimulatedFS
+    failed <- try (Runtime.createWithLaunchHook second walDir WAL.defaultConfig pid identity (\index -> when (index == 2) (fail "launch injection"))) :: IO (Either SomeException Runtime.Session)
+    check "launch failure is surfaced" (case failed of Left _ -> True; _ -> False)
+    _ <- Startup.open second walDir WAL.defaultConfig pid
+    pure ()
 
 probeLock :: FilePath -> IO ()
 probeLock directory = do

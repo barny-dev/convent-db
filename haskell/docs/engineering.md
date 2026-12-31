@@ -2,9 +2,9 @@
 
 ## Last update
 
-`2026-12-30T09:35:39+01:00`
+`2026-12-31T20:58:37+01:00`
 
-These component-level obligations apply to callers building a runtime. They do not imply that the integrated runtime exists.
+These notes describe shared Haskell component contracts and the current in-process session. Ordinary request scheduling and live storage operations remain integration work.
 
 ### Filesystem and WAL ownership
 
@@ -19,9 +19,7 @@ operation ordering, lock lifetime and recovery.
 
 `WAL.start` and its workers do not acquire database ownership. A live runtime
 caller must hold the ownership lock throughout startup and the service lifetime,
-start and join all workers, and only then release it. The startup-only coordinator
-below holds the lock for recovery and releases it when returning; it is not a
-live runtime.
+start and join all workers, and only then release it. `ConventDB.Runtime` does this for an in-process session. The startup-only coordinator holds the lock for recovery and releases it when returning.
 
 ### Catalog component
 
@@ -73,9 +71,29 @@ affected Cell behind the whole-span barrier, and allows WAL to persist the
 recovered frontier only after all required effects are durable. Once the
 frontier is known, startup retries eligible Cell tombstone cleanup before
 returning. A failed operation requires another open attempt: cleanup can fail
-after the frontier has advanced. The lock file is retained. A general runtime
-supervisor, ordinary database operations, and background cleanup remain future
-integration work.
+after the frontier has advanced. The lock file is retained. Ordinary database operations and background cleanup remain future integration work.
+
+### Runtime session and shutdown
+
+`Runtime.create` and `Runtime.open` retain the lock and the exact WAL service
+created by recovery, then start and supervise its workers before returning an
+opaque session. Prefer `withCreate` or `withOpen` for scoped use. `readSummary`
+returns the startup snapshot and is rejected once closing starts or failure is
+observed. Ordinary requests are not yet exposed.
+
+One atomic close transition freezes admission and captures the last assigned
+WSID. The owner wakes partial WAL batches, waits for WAL durability, protected
+users and registered drain obligations, then waits for actual read-durable
+reports to advance reclamation through that target. It requests a metadata cycle
+and waits for the synchronized, published P before stopping and joining the
+workers. Physical disposal can lag. Concurrent closers share the final outcome;
+a cancelled waiter does not cancel the owner. Worker or required persistence
+failure terminates the execution, and the final close outcome is published after
+the lock finalizer. Failed execution also waits for protected users to finish;
+internal blocking paths must observe terminal failure so they can release their
+uses. Internal extension hooks allow future services to freeze, drain and stop
+under the same owner. They must register durable work and report only real
+synchronized progress.
 
 ## Simulator boundaries and deferred validation
 
@@ -114,16 +132,14 @@ The [WAL guide](../../docs/specs/convent-db-wal-implementation-spec.md)
 defines the frontiers used below: persisted reclamation P, in-memory
 reclamation R, file highest WSID H, recovered durability D and reclaimability Q
 (the contiguous storage-unit-read-durable eligible prefix). Readers also gate
-physical retirement. Startup
-recovery is wired; the live runtime and its scheduling remain unimplemented.
+physical retirement. Startup recovery and session lifetime are wired; ordinary request scheduling remains unimplemented.
 
 ### Ownership and startup
 
 In [startup tests](../test/startup/Main.hs), `testLock` checks simulated
 contention preserves the PID; `testCreationFailures` checks incomplete roots,
 lost acknowledgment after durable bootstrap and recovery of the identity.
-`testLinux` creates and reopens on Linux. Native contention, owner death, PID
-handling and cross-process ownership still need coverage.
+`testLinux` creates and reopens on Linux. The [runtime suite](../test/runtime/Main.hs) also checks independent exec-based contention and reacquisition after killing an owner process; that process-death test does not model power loss.
 
 `testBarrier` checks that P waits for the final Cell sync, a competing open is
 rejected during replay, and the final state and frontier are correct. Empty
@@ -134,8 +150,7 @@ metadata persistence, verifies the recovered snapshots at P=3, and compares
 reclamation-file bytes across a further open without intervening writes. It also
 checks resumed increasing WSIDs. Startup cancellation and
 the test harness's partial worker launch and cancellation during joining are
-also exercised; these do not establish live runtime supervision. Native power-loss and
-live runtime access-gating and scheduling still need validation.
+also exercised. The runtime suite separately checks cancellation while a live open is replaying, during partial worker launch and while a close waiter is blocked, as well as an injected launch failure. Native power-loss and live request scheduling still need validation.
 
 ### WAL recovery and retirement
 
@@ -171,8 +186,4 @@ integration and verification of durable tombstones, exclusive access, durable
 physical removal and exact-identity reuse gates. Integrated runtime writes,
 publication ordering and catalog and Cell reconstruction remain to be checked.
 
-Connect WAL workers and read-durability reports to a runtime supervisor and
-scheduler. Validate that persistence failure stops ordinary access, wakes
-waiters and joins workers before ownership is released, including cancellation
-and uncertain persistence outcomes. The component and startup tests do not
-establish these end-to-end live-runtime guarantees.
+The runtime suite uses a private fixture to submit a real CREATE, synchronize its catalog and Cell files, report read durability and close with long WAL and metadata timers. It gates WAL, Cell and metadata synchronization and the lock finalizer, and checks P before reopening. It also checks terminal worker and metadata-sync failures and recovery after a simulated power loss. Ordinary request scheduling, real caller operations, live cleanup, additional cancellation windows and the complete failure matrix still need integrated validation.

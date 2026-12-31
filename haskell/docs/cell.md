@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T08:00:40+01:00`
+`2026-12-31T20:54:52+01:00`
 
 The [Cell specification](../../docs/specs/convent-db-cell-spec.md) defines the language-independent design. These notes describe obligations of callers of the Haskell implementation. Shared startup, filesystem and runtime obligations are in the [engineering notes](engineering.md).
 
@@ -42,7 +42,7 @@ admitted deletion cutoff across reconstruction. Runtime reclamation, exclusive r
 
 ## Evidence
 
-[Cell tests](../test/cell/Main.hs) exercise the component, including exact reopen after installing a shorter snapshot on simulated and Linux filesystems. In [startup testDataAlone](../test/startup/Main.hs), a deliberately missing or corrupt state file is restored on reopen from a durable DATA record. This test manipulates the file; it is not an injected-crash test.
+[Cell tests](../test/cell/Main.hs) exercise the component, including exact reopen after installing a shorter snapshot on simulated and Linux filesystems. The private [runtime fixture](../test/runtime/Main.hs) installs a Cell after its CREATE is WAL-durable and reports read durability only after both Cell and catalog synchronization; ordinary live Cell requests are not yet implemented. In [startup testDataAlone](../test/startup/Main.hs), a deliberately missing or corrupt state file is restored on reopen from a durable DATA record. This test manipulates the file; it is not an injected-crash test.
 
 From the repository root, run the focused suite with:
 

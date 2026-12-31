@@ -18,6 +18,7 @@ module ConventDB.WAL
     , awaitCapacity
     , status
     , awaitDurable
+    , readDurable
     , reportReadDurable
     , withRange
     , acquireRange
@@ -204,6 +205,9 @@ status wal wsid = do
 
 awaitDurable :: WAL -> WSID -> STM ()
 awaitDurable wal = Completion.awaitDurable (ordering wal)
+
+readDurable :: WAL -> STM WSID
+readDurable wal = checkFailure wal >> Completion.readDurable (ordering wal)
 
 reportReadDurable :: WAL -> Word64 -> WSID -> STM ()
 reportReadDurable wal suid upper = do

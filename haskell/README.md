@@ -2,13 +2,13 @@
 
 ## Last update
 
-`2026-12-30T09:15:27+01:00`
+`2026-12-31T20:54:52+01:00`
 
-This first implementation puts ConventDB's [language-independent specifications](../docs/README.md) into Haskell components and an integrated startup recovery coordinator. You can build and exercise the components and recovery tests today. The [project methodology](../README.md#development-methodology) describes how this work is developed.
+This first implementation puts ConventDB's [language-independent specifications](../docs/README.md) into Haskell components, integrated startup recovery and a supervised in-process session. You can build and exercise the components, recovery and session lifecycle today. The [project methodology](../README.md#development-methodology) describes how this work is developed.
 
 ## Current capabilities
 
-This is a buildable and testable collection of database components with integrated startup recovery, not yet a runnable database service. There is no unified read/write API, external request handling, standalone database executable, or runtime supervision and scheduling integration. Individual components can be exercised programmatically or through their test suites. A future milestone is integrating them into a live database runtime.
+The [runtime session](src/ConventDB/Runtime.hs) creates or opens a database under exclusive ownership and supervises the recovered WAL workers. Closing freezes admission, forces the durability frontiers and joins the workers before releasing the lock. `readSummary` returns the immutable startup snapshot, not a live catalog view. The session exposes no ordinary read/write requests; scheduling, external request handling and a standalone executable remain future work.
 
 ## Build and test
 
@@ -20,11 +20,11 @@ cabal build all --enable-tests
 cabal test all --test-show-details=direct
 ```
 
-For the startup recovery suite alone, from the repository root:
+For the startup and runtime lifecycle suites, from the repository root:
 
 ```sh
 cd haskell
-cabal test startup-tests --test-show-details=direct
+cabal test startup-tests runtime-tests --test-show-details=direct
 ```
 
 The native backend assumes a local Linux filesystem with directory fsync, `flock`, and `renameat2` with `RENAME_NOREPLACE`. The same filesystem interface supports native I/O and deterministic fault injection in the simulator. The simulator models faults, process crashes and power loss at filesystem call boundaries, not torn writes or all physical persistence outcomes. See the [engineering notes](docs/engineering.md) for limitations and caller contracts.
@@ -46,11 +46,11 @@ User storage types currently include:
 
 ## When can startup advance the persisted reclamation frontier?
 
-[Startup.recover](src/ConventDB/Startup.hs) supplies WAL with a record callback and a whole-span barrier. [WAL.start](src/ConventDB/WAL.hs) prepares recovery and calls `Recovery.finishStartup`, which applies captured records in order, then calls the barrier for the affected units. The coordinator persists catalog lifecycle images and restores the affected units before the barrier returns. Only then does recovery force the recovered frontier through [metadata](src/ConventDB/Metadata.hs).
+[Startup.recover](src/ConventDB/Startup/Internal.hs) supplies WAL with a record callback and a whole-span barrier. [WAL.start](src/ConventDB/WAL.hs) prepares recovery and calls `Recovery.finishStartup`, which applies captured records in order, then calls the barrier for the affected units. The coordinator persists catalog lifecycle images and restores the affected units before the barrier returns. Only then does recovery force the recovered frontier through [metadata](src/ConventDB/Metadata.hs).
 
 In [testBarrier](test/startup/Main.hs), blocking the final required sync leaves the persisted frontier unchanged and a competing open is rejected immediately with `DatabaseInUse`; after release, recovery returns the expected frontier and state. This is evidence for that barrier, not every crash behavior. Physical WAL retirement still depends on its other reclamation gates.
 
-`Startup.create` and `Startup.open` hold the database lock for their operation, release it and return a recovery summary. They do not return a running database or start a persistent worker service. Startup performs eligible tombstone cleanup; a live runtime, supervision, scheduling and their integration remain unimplemented. See [engineering notes](docs/engineering.md) for existing coverage and outstanding obligations.
+`Startup.create` and `Startup.open` hold the database lock for their operation, release it and return a recovery summary. They do not return a running database or start a persistent worker service. Startup performs eligible tombstone cleanup. `Runtime.create` and `Runtime.open` retain the same recovered WAL and lock in a supervised session; `Runtime.withCreate` and `Runtime.withOpen` provide scoped use. Live request scheduling and cleanup remain unimplemented. See [engineering notes](docs/engineering.md) for existing coverage and outstanding obligations.
 
 ## Contributing
 
