@@ -365,6 +365,37 @@ workerTests = do
     either throwIO pure result
     expectMeta WorkerAlreadyRun (Service.runWorker worker)
 
+forcedPublication :: IO ()
+forcedPublication = do
+    (fs, _) <- Simulated.newSimulatedFS
+    seed fs Store.reclamationPath (Codec.encodeHeader (WSID 40))
+    cursor <- Store.inspectReclamation fs >>= Store.stabilize fs
+    r <- STM.newTVarIO (WSID 52)
+    stopping <- STM.newTVarIO False
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    done <- newEmptyMVar
+    let gated = fs {FS.syncFile = \h -> putMVar entered () >> takeMVar release >> FS.syncFile fs h}
+        hooks = Hooks (STM.readTVar r) (\_ -> pure ())
+    service <- Runtime.newMetadata gated (Config 60000000 4096) hooks (STM.readTVar stopping) cursor
+    worker <- onlyWorker service
+    _ <- forkIO $ do
+        result <- try (Service.runWorker worker) :: IO (Either SomeException ())
+        putMVar done result
+    STM.atomically (Runtime.requestPersist (Service.handle service))
+    await "forced first sync" (takeMVar entered)
+    STM.atomically $ do
+        STM.writeTVar r (WSID 65)
+        Runtime.requestPersist (Service.handle service)
+    assertEq "force waits for sync" (WSID 40) =<< STM.atomically (Runtime.readPersisted (Service.handle service))
+    putMVar release ()
+    await "forced second sync" (takeMVar entered)
+    assertEq "first captured frontier" (WSID 52) =<< STM.atomically (Runtime.readPersisted (Service.handle service))
+    putMVar release ()
+    await "forced second publication" $ STM.atomically $ Runtime.readPersisted (Service.handle service) >>= STM.check . (== WSID 65)
+    STM.atomically (STM.writeTVar stopping True)
+    await "forced worker stop" (takeMVar done) >>= either throwIO pure
+
 cancellation :: IO ()
 cancellation = do
     (fs, _) <- Simulated.newSimulatedFS
@@ -790,6 +821,7 @@ main = do
     publicationRace
     compactionCrashes
     workerTests
+    forcedPublication
     cancellation
     failures
     idleCompaction

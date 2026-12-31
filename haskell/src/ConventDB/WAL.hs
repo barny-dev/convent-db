@@ -23,6 +23,9 @@ module ConventDB.WAL
     , acquireRange
     , release
     , readPersisted
+    , freezeAdmissions
+    , awaitReclaimed
+    , requestPersist
     , requestStop
     , awaitStopped
     ) where
@@ -259,6 +262,25 @@ release = Queue.release
 
 readPersisted :: WAL -> STM WSID
 readPersisted wal = checkFailure wal >> Metadata.readPersisted (metadata wal)
+
+-- | Atomically bar later admissions, capture the final assigned WSID and wake
+-- the dispatcher so that a partially filled batch does not wait for its timer.
+freezeAdmissions :: WAL -> STM WSID
+freezeAdmissions wal = do
+    checkFailure wal
+    Queue.closeAdmissions (staging wal)
+    target <- Queue.readAdmission (staging wal)
+    Dispatch.requestDrain (dispatch wal)
+    pure target
+
+awaitReclaimed :: WAL -> WSID -> STM ()
+awaitReclaimed wal target = do
+    checkFailure wal
+    current <- Queue.readReclaimed (staging wal)
+    STM.check (current >= target)
+
+requestPersist :: WAL -> STM ()
+requestPersist wal = checkFailure wal >> Metadata.requestPersist (metadata wal)
 
 requestStop :: WAL -> STM ()
 requestStop wal = do

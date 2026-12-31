@@ -4,6 +4,7 @@ module ConventDB.WAL.Dispatch
     , Dispatch
     , new
     , newRecovered
+    , requestDrain
     , requestStop
     , awaitStopped
     ) where
@@ -43,6 +44,7 @@ data Dispatch = Dispatch
     , completion :: !Completion
     , config :: !Config
     , stopping :: !(TVar Bool)
+    , draining :: !(TVar Bool)
     , failure :: !(TVar (Maybe SomeException))
     , dispatchDone :: !(STM.TMVar (Either SomeException ()))
     , completionDone :: !(STM.TMVar (Either SomeException ()))
@@ -59,10 +61,11 @@ newRecovered q p c cfg predecessor recovered failed
     | otherwise = do
         STM.atomically (FilePool.attachQueue p q)
         stopVar <- STM.newTVarIO False
+        drainVar <- STM.newTVarIO False
         dispatcherResult <- STM.newEmptyTMVarIO
         completionResult <- STM.newEmptyTMVarIO
         let initial = fmap (\file -> let Offset offset = FilePool.nextOffset file in (file, offset)) recovered
-            d = Dispatch q p c cfg stopVar failed dispatcherResult completionResult
+            d = Dispatch q p c cfg stopVar drainVar failed dispatcherResult completionResult
         pure $
             Service
                 d
@@ -74,6 +77,10 @@ requestStop :: Dispatch -> STM ()
 requestStop d = do
     Queue.closeAdmissions (queue d)
     STM.writeTVar (stopping d) True
+
+-- | Flush pending batches without stopping workers or closing admission.
+requestDrain :: Dispatch -> STM ()
+requestDrain d = STM.writeTVar (draining d) True
 
 {- | Wait for dispatch and completion, then for every executor to close.
 The supervisor still joins the worker threads after stopping the pool.
@@ -108,7 +115,7 @@ checkFailure d = do
     for_ failed STM.throwSTM
 
 nextBatch :: Dispatch -> Bool -> IO (Maybe [Entry])
-nextBatch d draining = do
+nextBatch d drainingBacklog = do
     first <- STM.atomically $ do
         checkFailure d
         item <- Queue.takeDispatch (queue d)
@@ -130,7 +137,8 @@ nextBatch d draining = do
                 entries <- takeAvailable (batchCount (config d) - 1)
                 expired <- STM.readTVar timer
                 stopNow <- STM.readTVar (stopping d)
-                STM.check (length entries == batchCount (config d) - 1 || expired || stopNow || draining)
+                drainNow <- STM.readTVar (draining d)
+                STM.check (length entries == batchCount (config d) - 1 || expired || stopNow || drainNow || drainingBacklog)
                 pure entries
             pure (Just (entry : rest))
   where
@@ -163,8 +171,8 @@ startDispatch d active predecessor = case active of
 dispatchLoop :: Dispatch -> Maybe (WriteFile, Word64) -> WSID -> IO ()
 dispatchLoop d = loop False
   where
-    loop draining active predecessor = do
-        batch <- nextBatch d draining
+    loop drainingBacklog active predecessor = do
+        batch <- nextBatch d drainingBacklog
         case batch of
             Nothing -> STM.atomically $ do
                 case active of

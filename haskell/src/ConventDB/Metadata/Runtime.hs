@@ -31,7 +31,10 @@ defaultConfig = Config 1000000 4096
 
 -- Both hooks must be nonblocking; in particular onPersisted must not retry.
 data Hooks = Hooks {readReclaimed :: STM WSID, onPersisted :: WSID -> STM ()}
-newtype Metadata = Metadata {readPersisted :: STM WSID}
+data Metadata = Metadata
+    { readPersisted :: STM WSID
+    , requestPersist :: STM ()
+    }
 
 persistOnce :: FS f -> Hooks -> TVar WSID -> Cursor -> IO Cursor
 persistOnce fs hooks p old = mask $ \restore -> do
@@ -68,6 +71,7 @@ newMetadata fs config hooks stopping initial = do
     when (intervalMicros config <= 0 || compactionThreshold config == 0) (throwIO InvalidConfiguration)
     p <- STM.newTVarIO (Codec.covered initial)
     started <- STM.newTVarIO False
+    requested <- STM.newTVarIO False
     let run = mask $ \restore -> do
             STM.atomically $ do
                 already <- STM.readTVar started
@@ -75,7 +79,16 @@ newMetadata fs config hooks stopping initial = do
                 STM.writeTVar started True
             let loop c = do
                     timer <- STM.registerDelay (intervalMicros config)
-                    stop <- restore $ STM.atomically $ waitForTickOrStop stopping (STM.readTVar timer)
+                    stop <- restore $ STM.atomically $ do
+                        stopNow <- stopping
+                        if stopNow
+                            then pure True
+                            else do
+                                forced <- STM.readTVar requested
+                                tick <- STM.readTVar timer
+                                STM.check (forced || tick)
+                                STM.writeTVar requested False
+                                pure False
                     unless stop $ do
                         c' <- restore (persistOnce fs hooks p c)
                         nowStop <- STM.atomically stopping
@@ -83,7 +96,7 @@ newMetadata fs config hooks stopping initial = do
                             c'' <- restore (compactIfDue fs config p c')
                             loop c''
             loop initial
-    pure (Service (Metadata (STM.readTVar p)) [Worker "metadata" run])
+    pure (Service (Metadata (STM.readTVar p) (STM.writeTVar requested True)) [Worker "metadata" run])
 
 -- Read stop first in the same transaction so simultaneous readiness stops.
 waitForTickOrStop :: STM Bool -> STM Bool -> STM Bool
