@@ -116,6 +116,7 @@ tests = do
     session <- Runtime.create tracked walDir config pid identity
     STM.atomically (STM.writeTVar armed True)
     admitted <- MVar.newEmptyMVar
+    installGate <- MVar.newEmptyMVar
     durable <- MVar.newEmptyMVar
     proceed <- MVar.newEmptyMVar
     reported <- MVar.newEmptyMVar
@@ -135,6 +136,7 @@ tests = do
                     bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
                     state <- right (Cell.initial bound wsid "initial")
                     MVar.putMVar admitted (wal, wsid, content, bound, state)
+                    MVar.takeMVar installGate
                 check "fixture submitted" (result == WAL.Submitted (WSID 1))
                 (wal', wsid, content, bound, state) <- MVar.readMVar admitted
                 STM.atomically (WAL.awaitDurable wal' wsid)
@@ -163,6 +165,10 @@ tests = do
     beforeSync <- STM.atomically (WAL.readPersisted wal)
     check "P remains unchanged before WAL sync" (beforeSync == WSID 0)
     MVar.putMVar walRelease ()
+    await "WAL durability before local installation" (STM.atomically (WAL.awaitDurable wal (WSID 1)))
+    beforeInstall <- MVar.tryReadMVar closeDone
+    check "close waits for submitted local installation" (isNothing beforeInstall)
+    MVar.putMVar installGate ()
     await "forced WAL batch" (MVar.takeMVar durable)
     persistedBefore <- STM.atomically (WAL.readPersisted wal)
     premature <- MVar.tryReadMVar closeDone
