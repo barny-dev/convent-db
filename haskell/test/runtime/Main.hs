@@ -485,10 +485,15 @@ requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append
             STM.atomically (WAL.reportReadDurable wal 1 wsid)
     _ <- forkFinally (fixture `Exception.catch` failSession) (MVar.putMVar fixtureDone)
     _ <- await (phase ++ " admission") (MVar.readMVar submitted)
-    closed <- await (phase ++ " close") (try (Runtime.close session) :: IO (Either SomeException ()))
+    closeA <- MVar.newEmptyMVar
+    closeB <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeA)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeB)
+    closedA <- await (phase ++ " first close") (MVar.takeMVar closeA)
+    closedB <- await (phase ++ " second close") (MVar.takeMVar closeB)
     _ <- await (phase ++ " fixture") (MVar.takeMVar fixtureDone)
     wasHit <- STM.readTVarIO hit
-    check (phase ++ " failed the execution") (wasHit && case closed of Left _ -> True; _ -> False)
+    check (phase ++ " failed both closers with the same cause") (wasHit && case (closedA, closedB) of (Left a, Left b) -> Exception.displayException a == Exception.displayException b; _ -> False)
     Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.PowerLoss)
     crash <- try (FS.listDirectory fs FS.root) :: IO (Either Simulated.SimCrash [FS.FileName])
     check (phase ++ " power loss reached") (case crash of Left _ -> True; _ -> False)
