@@ -10,10 +10,13 @@ module ConventDB.Runtime.Internal
     , withUse
     , handoff
     , awaitClosing
+    , Extension (..)
+    , createWith
+    , openWith
     ) where
 
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
-import Control.Concurrent.STM (STM, TMVar, TVar)
+import Control.Concurrent.STM (STM, TVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException)
 import Control.Exception qualified as Exception
@@ -28,6 +31,7 @@ import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID)
 import Data.ByteString (ByteString)
 import Data.IORef qualified as IORef
+import Data.Maybe (isJust)
 import Data.Word (Word64)
 
 data Session = Session
@@ -35,11 +39,23 @@ data Session = Session
     , sessionWAL :: !WAL
     , closeTarget :: !(TVar (Maybe WSID))
     , users :: !(TVar Int)
-    , terminal :: !(TMVar SomeException)
-    , finished :: !(TMVar (Either SomeException ()))
+    , terminal :: !(STM.TMVar SomeException)
+    , finished :: !(STM.TMVar (Either SomeException ()))
+    , extensions :: ![Extension]
     }
 
-data Running = Running !ThreadId !(TMVar (Either SomeException ()))
+-- Factories build handles and unstarted workers only. Hooks must not perform
+-- IO; freeze and stop must commit without retrying.
+data Extension = Extension
+    { extensionWorkers :: [Service.Worker]
+    , extensionFreeze :: STM ()
+    , extensionDrain :: WSID -> STM ()
+    , extensionStop :: STM ()
+    }
+
+type ExtensionFactory = Summary -> WAL -> IO [Extension]
+
+data Running = Running !ThreadId !(STM.TMVar (Either SomeException ()))
 
 data WorkerFailure = WorkerFailure String SomeException deriving (Show)
 instance Exception.Exception WorkerFailure
@@ -52,6 +68,12 @@ create fs directory config pid identity = start (Startup.withCreate fs directory
 open :: FS f -> Path -> WAL.Config -> IO ByteString -> IO Session
 open fs directory config pid = start (Startup.withOpen fs directory config pid)
 
+createWith :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> ExtensionFactory -> IO Session
+createWith fs directory config pid identity = startWith (Startup.withCreate fs directory config pid identity)
+
+openWith :: FS f -> Path -> WAL.Config -> IO ByteString -> ExtensionFactory -> IO Session
+openWith fs directory config pid = startWith (Startup.withOpen fs directory config pid)
+
 withCreate :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Session -> IO a) -> IO a
 withCreate fs directory config pid identity = Exception.bracket (create fs directory config pid identity) close
 
@@ -60,13 +82,16 @@ withOpen fs directory config pid = Exception.bracket (open fs directory config p
 
 -- The owner publishes completion only after the lock's close finalizer.
 start :: OwnedStartup -> IO Session
-start startup = Exception.mask $ \restore -> do
+start startup = startWith startup (\_ _ -> pure [])
+
+startWith :: OwnedStartup -> ExtensionFactory -> IO Session
+startWith startup makeExtensions = Exception.mask $ \restore -> do
     ready <- STM.newEmptyTMVarIO
     done <- STM.newEmptyTMVarIO
     owner <- forkIOWithUnmask $ \unmask -> do
-        result <- Exception.try (unmask (startup (runOwned ready done)))
+        result <- Exception.try (unmask (startup (runOwned ready done makeExtensions)))
         STM.atomically $ do
-            void (STM.tryPutTMVar ready (either Left (const (Left (Exception.toException (userError "owner stopped before readiness")))) result))
+            void (STM.tryPutTMVar ready (const (Left (Exception.toException (userError "owner stopped before readiness"))) =<< result))
             STM.putTMVar done result
     let abandon = do
             killThread owner
@@ -74,15 +99,16 @@ start startup = Exception.mask $ \restore -> do
     outcome <- restore (STM.atomically (STM.readTMVar ready)) `Exception.onException` abandon
     either Exception.throwIO pure outcome
 
-runOwned :: TMVar (Either SomeException Session) -> TMVar (Either SomeException ()) -> Summary -> Service WAL -> IO ()
-runOwned ready done summary service = Exception.mask $ \restore -> do
+runOwned :: STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeException ()) -> ExtensionFactory -> Summary -> Service WAL -> IO ()
+runOwned ready done makeExtensions summary service = Exception.mask $ \restore -> do
     target <- STM.newTVarIO Nothing
     active <- STM.newTVarIO 0
     failed <- STM.newEmptyTMVarIO
     stopping <- STM.newTVarIO False
     started <- IORef.newIORef []
     let wal = Service.handle service
-        session = Session summary wal target active failed done
+    extra <- restore (makeExtensions summary wal)
+    let session = Session summary wal target active failed done extra
         cancelStarted = do
             workers <- IORef.readIORef started
             forM_ workers $ \(Running tid _) -> killThread tid
@@ -106,12 +132,14 @@ runOwned ready done summary service = Exception.mask $ \restore -> do
                 current <- STM.readTVar target
                 maybe STM.retry pure current
             STM.atomically (guarded session (WAL.awaitDurable wal cutoff))
+            STM.atomically (guarded session (mapM_ (\extension -> extensionDrain extension cutoff) extra))
             STM.atomically (guarded session (STM.readTVar active >>= STM.check . (== 0)))
             STM.atomically (guarded session (WAL.awaitReclaimed wal cutoff))
             STM.atomically (guarded session (WAL.requestPersist wal))
             STM.atomically (guarded session (WAL.readPersisted wal >>= STM.check . (>= cutoff)))
             STM.atomically $ guarded session $ do
                 STM.writeTVar stopping True
+                mapM_ extensionStop extra
                 WAL.requestStop wal
             STM.atomically (guarded session (WAL.awaitStopped wal))
             workers <- IORef.readIORef started
@@ -119,7 +147,7 @@ runOwned ready done summary service = Exception.mask $ \restore -> do
                 result <- STM.atomically (guarded session (STM.readTMVar joined))
                 either Exception.throwIO pure result
             STM.atomically (checkTerminal session)
-    (mapM_ launch (Service.workers service) >> restore execute) `Exception.onException` cancelStarted
+    (mapM_ launch (Service.workers service ++ concatMap extensionWorkers extra) >> restore execute) `Exception.onException` cancelStarted
 
 checkTerminal :: Session -> STM ()
 checkTerminal session = do
@@ -131,10 +159,11 @@ guarded :: Session -> STM a -> STM a
 guarded session action = checkTerminal session >> action
 
 awaitClosing :: Session -> STM ()
-awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . maybe False (const True)
+awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . isJust
 
--- | Admission is frozen in the same commit that captures the final WSID.
--- The dedicated owner finishes cleanup even if this caller is cancelled.
+{- | Admission is frozen in the same commit that captures the final WSID.
+The dedicated owner finishes cleanup even if this caller is cancelled.
+-}
 close :: Session -> IO ()
 close session = do
     STM.atomically $ do
@@ -146,10 +175,12 @@ close session = do
                 case result of
                     Just _ -> pure ()
                     Nothing -> do
-                        (do
-                            cutoff <- guarded session (WAL.freezeAdmissions (sessionWAL session))
-                            STM.writeTVar (closeTarget session) (Just cutoff)
-                            ) `STM.catchSTM` ignoreTerminal
+                        ( do
+                                cutoff <- guarded session (WAL.freezeAdmissions (sessionWAL session))
+                                mapM_ extensionFreeze (extensions session)
+                                STM.writeTVar (closeTarget session) (Just cutoff)
+                            )
+                            `STM.catchSTM` ignoreTerminal
     STM.atomically (STM.readTMVar (finished session)) >>= either Exception.throwIO pure
   where
     ignoreTerminal :: SomeException -> STM ()

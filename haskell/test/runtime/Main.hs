@@ -2,28 +2,39 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkFinally)
+import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
-import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (unless)
+import Control.Exception (SomeException, bracket, throwIO, try)
+import Control.Monad (unless, when)
 import ConventDB.Catalog qualified as Catalog
 import ConventDB.Catalog.Store qualified as CatalogStore
 import ConventDB.Cell qualified as Cell
 import ConventDB.FS qualified as FS
+import ConventDB.FS.Linux qualified as Linux
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Metadata qualified as Metadata
 import ConventDB.Runtime.Internal qualified as Runtime
+import ConventDB.Service qualified as Service
 import ConventDB.Startup qualified as Startup
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
+import Data.Maybe (isJust, isNothing)
+import System.Directory qualified as Directory
+import System.Environment qualified as Environment
+import System.Exit (ExitCode (ExitSuccess))
+import System.FilePath qualified as FilePath
+import System.IO qualified as IO
+import System.Posix.IO qualified as PosixIO
+import System.Posix.Process qualified as Process
+import System.Posix.Signals qualified as Signals
 import System.Timeout qualified as Timeout
 
 check :: String -> Bool -> IO ()
 check label value = unless value (fail label)
 
-right :: Show e => Either e a -> IO a
+right :: (Show e) => Either e a -> IO a
 right = either (fail . show) pure
 
 await :: String -> IO a -> IO a
@@ -34,6 +45,15 @@ walDir = FS.root FS.</> either error id (FS.fileName "wal")
 
 main :: IO ()
 main = do
+    args <- Environment.getArgs
+    case args of
+        ["--probe-lock", directory] -> probeLock directory
+        ["--hold-lock", directory] -> holdLock directory
+        [] -> tests
+        _ -> fail "unknown test arguments"
+
+tests :: IO ()
+tests = do
     (fs, _) <- Simulated.newSimulatedFS
     let config = WAL.defaultConfig {WAL.maxBatchDelayMicros = 60000000, WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 60000000}}
         pid = pure "123"
@@ -60,32 +80,31 @@ main = do
             enabled <- STM.readTVar armed
             taken <- STM.readTVar gate
             if enabled && not taken then STM.writeTVar gate True >> pure True else pure False
-        tracked = fs
-            { FS.openFile = \path mode -> do
-                handle <- FS.openFile fs path mode
-                MVar.modifyMVar_ paths (pure . ((handle, path) :))
-                pure handle
-            , FS.closeFile = \handle -> do
-                current <- MVar.readMVar paths
-                if lookup handle current == Just lockPath then do
-                    shouldWait <- claim lockGate
-                    if shouldWait then MVar.putMVar lockEntered () >> MVar.takeMVar lockRelease else pure ()
-                  else pure ()
-                FS.closeFile fs handle
-                MVar.modifyMVar_ paths (pure . filter ((/= handle) . fst))
-            , FS.syncFile = \handle -> do
-                current <- MVar.readMVar paths
-                let path = lookup handle current
-                FS.Size size <- FS.getFileSize fs handle
-                let wait gate entered release = do
-                        shouldWait <- claim gate
-                        if shouldWait then MVar.putMVar entered () >> MVar.takeMVar release else pure ()
-                if path == Just cellPath then wait cellGate cellEntered cellRelease else pure ()
-                if path == Just metadataPath then wait metadataGate metadataEntered metadataRelease else pure ()
-                if maybe False (\p -> FS.parent p == Just walDir) path && size > 36
-                    then wait walGate walEntered walRelease else pure ()
-                FS.syncFile fs handle
-            }
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ paths (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar paths
+                    when (lookup handle current == Just lockPath) $ do
+                        shouldWait <- claim lockGate
+                        when shouldWait (MVar.putMVar lockEntered () >> MVar.takeMVar lockRelease)
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ paths (pure . filter ((/= handle) . fst))
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar paths
+                    let path = lookup handle current
+                    FS.Size size <- FS.getFileSize fs handle
+                    let wait gate entered release = do
+                            shouldWait <- claim gate
+                            when shouldWait (MVar.putMVar entered () >> MVar.takeMVar release)
+                    when (path == Just cellPath) (wait cellGate cellEntered cellRelease)
+                    when (path == Just metadataPath) (wait metadataGate metadataEntered metadataRelease)
+                    when (maybe False (\p -> FS.parent p == Just walDir) path && size > 36) (wait walGate walEntered walRelease)
+                    FS.syncFile fs handle
+                }
     session <- Runtime.create tracked walDir config pid identity
     STM.atomically (STM.writeTVar armed True)
     admitted <- MVar.newEmptyMVar
@@ -93,29 +112,31 @@ main = do
     proceed <- MVar.newEmptyMVar
     fixtureDone <- MVar.newEmptyMVar
     closeDone <- MVar.newEmptyMVar
-    _ <- forkFinally
-        (Runtime.withUse session $ \summary wal -> do
-            plan <- right (Catalog.prepareCreate 1 1 1 "initial" (Startup.catalog summary))
-            let build wsid = case Catalog.materialize wsid plan of
-                    Right (bytes, _, _) -> bytes
-                    Left err -> error err
-            result <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> do
-                (_, root, content) <- right (Catalog.materialize wsid plan)
-                descriptor <- maybe (fail "missing descriptor") pure (Catalog.retainedLookup 1 root)
-                bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
-                state <- right (Cell.initial bound wsid "initial")
-                MVar.putMVar admitted (wal, wsid, content, bound, state)
-            check "fixture submitted" (result == WAL.Submitted (WSID 1))
-            (wal', wsid, content, bound, state) <- MVar.readMVar admitted
-            STM.atomically (WAL.awaitDurable wal' wsid)
-            check "initial state becomes readable" (case Cell.readSnapshot (Cell.publish wsid state) of Cell.ReadSnapshot value -> Cell.snapshotBytes value == "initial"; _ -> False)
-            MVar.putMVar durable ()
-            MVar.takeMVar proceed
-            CatalogStore.writeLifecycle tracked 1 wsid content
-            value <- right (Cell.snapshot 0 "initial")
-            Cell.install tracked bound value
-            STM.atomically (WAL.reportReadDurable wal' 1 wsid)
-        ) (MVar.putMVar fixtureDone)
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "initial" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                result <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> do
+                    (_, root, content) <- right (Catalog.materialize wsid plan)
+                    descriptor <- maybe (fail "missing descriptor") pure (Catalog.retainedLookup 1 root)
+                    bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                    state <- right (Cell.initial bound wsid "initial")
+                    MVar.putMVar admitted (wal, wsid, content, bound, state)
+                check "fixture submitted" (result == WAL.Submitted (WSID 1))
+                (wal', wsid, content, bound, state) <- MVar.readMVar admitted
+                STM.atomically (WAL.awaitDurable wal' wsid)
+                check "initial state becomes readable" (case Cell.readSnapshot (Cell.publish wsid state) of Cell.ReadSnapshot value -> Cell.snapshotBytes value == "initial"; _ -> False)
+                MVar.putMVar durable ()
+                MVar.takeMVar proceed
+                CatalogStore.writeLifecycle tracked 1 wsid content
+                value <- right (Cell.snapshot 0 "initial")
+                Cell.install tracked bound value
+                STM.atomically (WAL.reportReadDurable wal' 1 wsid)
+            )
+            (MVar.putMVar fixtureDone)
     (wal, _, _, _, _) <- await "admission" (MVar.readMVar admitted)
     _ <- forkFinally (Runtime.close session) (MVar.putMVar closeDone)
     await "freeze" (STM.atomically (Runtime.awaitClosing session))
@@ -128,20 +149,27 @@ main = do
     await "forced WAL batch" (MVar.takeMVar durable)
     persistedBefore <- STM.atomically (WAL.readPersisted wal)
     premature <- MVar.tryReadMVar closeDone
-    check "close waits for actual storage durability" (persistedBefore == WSID 0 && maybe True (const False) premature)
+    check "close waits for actual storage durability" (persistedBefore == WSID 0 && isNothing premature)
     MVar.putMVar proceed ()
     await "Cell sync" (MVar.takeMVar cellEntered)
     atCell <- MVar.tryReadMVar closeDone
-    check "close waits during Cell sync" (maybe True (const False) atCell)
+    check "close waits during Cell sync" (isNothing atCell)
     MVar.putMVar cellRelease ()
     fixture <- await "fixture completion" (MVar.takeMVar fixtureDone)
     either (throwIO :: SomeException -> IO ()) pure fixture
     await "metadata sync" (MVar.takeMVar metadataEntered)
     duringMetadata <- STM.atomically (WAL.readPersisted wal)
     atMetadata <- MVar.tryReadMVar closeDone
-    check "P is unpublished during metadata sync" (duringMetadata == WSID 0 && maybe True (const False) atMetadata)
+    check "P is unpublished during metadata sync" (duringMetadata == WSID 0 && isNothing atMetadata)
     MVar.putMVar metadataRelease ()
     await "lock finalizer" (MVar.takeMVar lockEntered)
+    waiterStarted <- MVar.newEmptyMVar
+    waiterDone <- MVar.newEmptyMVar
+    waiter <- forkFinally (MVar.putMVar waiterStarted () >> Runtime.close session) (MVar.putMVar waiterDone)
+    await "second close waiter" (MVar.takeMVar waiterStarted)
+    killThread waiter
+    waiterResult <- await "cancelled close waiter" (MVar.takeMVar waiterDone)
+    check "cancelling one closer does not abandon the owner" (case waiterResult of Left _ -> True; _ -> False)
     contested <- try (Startup.open fs walDir config (pure "different")) :: IO (Either Startup.StartupError Startup.Summary)
     check "ownership retained through finalizer" (case contested of Left Startup.DatabaseInUse -> True; _ -> False)
     MVar.putMVar lockRelease ()
@@ -154,4 +182,239 @@ main = do
     bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
     value <- Cell.open fs bound
     check "real Cell survives reopen" (Cell.snapshotBytes value == "initial")
+    cancelledHandoff
+    metadataSyncFailure
+    workerFailure
+    extensionDrain
+    linuxProcesses
     putStrLn "runtime tests passed"
+
+-- Cancellation after submission must end the execution, not reject the write
+-- or leave an owned database whose admitted installation has disappeared.
+cancelledHandoff :: IO ()
+cancelledHandoff = do
+    (fs, _) <- Simulated.newSimulatedFS
+    let pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create fs walDir WAL.defaultConfig pid identity
+    submitted <- MVar.newEmptyMVar
+    parked <- MVar.newEmptyMVar
+    done <- MVar.newEmptyMVar
+    tid <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "cancelled" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                _ <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> do
+                    MVar.putMVar submitted (wal, wsid)
+                    MVar.takeMVar parked
+                pure ()
+            )
+            (MVar.putMVar done)
+    (wal, wsid) <- await "cancelled handoff admission" (MVar.takeMVar submitted)
+    await "cancelled handoff WAL sync" (STM.atomically (WAL.awaitDurable wal wsid))
+    killThread tid
+    caller <- await "cancelled handoff caller" (MVar.takeMVar done)
+    check "handoff caller was cancelled" (case caller of Left _ -> True; _ -> False)
+    closed <- await "failed session close" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "cancelled handoff fails the execution" (case closed of Left _ -> True; _ -> False)
+    handles <- MVar.newMVar []
+    syncEntered <- MVar.newEmptyMVar
+    syncGate <- MVar.newEmptyMVar
+    openDone <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        cellPath = FS.root FS.</> file "su" FS.</> file "0000000000000001" FS.</> file "state.dat"
+        gated =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    when (lookup handle current == Just cellPath) (MVar.putMVar syncEntered () >> MVar.takeMVar syncGate)
+                    FS.syncFile fs handle
+                }
+    opener <- forkFinally (Runtime.open gated walDir WAL.defaultConfig pid) (MVar.putMVar openDone)
+    await "replay Cell sync" (MVar.takeMVar syncEntered)
+    contested <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "replay holds the owner lock" (case contested of Left Startup.DatabaseInUse -> True; _ -> False)
+    killThread opener
+    openResult <- await "cancelled live opener" (MVar.takeMVar openDone)
+    check "cancelled opener did not return a handle" (case openResult of Left _ -> True; _ -> False)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "durable admitted history survives failure" (Startup.persisted recovered == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog recovered)))
+
+-- A required runtime metadata sync failure ends the execution and leaves the
+-- acknowledged WAL and storage state recoverable after a simulated power loss.
+metadataSyncFailure :: IO ()
+metadataSyncFailure = do
+    (fs, control) <- Simulated.newSimulatedFS
+    paths <- MVar.newMVar []
+    armed <- STM.newTVarIO False
+    hit <- STM.newTVarIO False
+    let file name = either error id (FS.fileName name)
+        metadataPath = FS.root FS.</> file "reclamation.dat"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ paths (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ paths (pure . filter ((/= handle) . fst))
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar paths
+                    inject <- STM.atomically $ do
+                        enabled <- STM.readTVar armed
+                        if enabled && lookup handle current == Just metadataPath
+                            then STM.writeTVar hit True >> pure True
+                            else pure False
+                    if inject then fail "injected metadata sync failure" else FS.syncFile fs handle
+                }
+        config = WAL.defaultConfig {WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 60000000}}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir config pid identity
+    STM.atomically (STM.writeTVar armed True)
+    submitted <- MVar.newEmptyMVar
+    fixtureDone <- MVar.newEmptyMVar
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "failure" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                _ <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> MVar.putMVar submitted wsid
+                wsid <- MVar.readMVar submitted
+                STM.atomically (WAL.awaitDurable wal wsid)
+                (_, root, content) <- right (Catalog.materialize wsid plan)
+                descriptor <- maybe (fail "missing failure descriptor") pure (Catalog.retainedLookup 1 root)
+                bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                CatalogStore.writeLifecycle tracked 1 wsid content
+                value <- right (Cell.snapshot 0 "failure")
+                Cell.install tracked bound value
+                STM.atomically (WAL.reportReadDurable wal 1 wsid)
+            )
+            (MVar.putMVar fixtureDone)
+    _ <- await "failure fixture admission" (MVar.readMVar submitted)
+    closed <- await "metadata failure close" (try (Runtime.close session) :: IO (Either SomeException ()))
+    fixture <- await "metadata failure fixture" (MVar.takeMVar fixtureDone)
+    either (throwIO :: SomeException -> IO ()) pure fixture
+    didHit <- STM.readTVarIO hit
+    check "metadata failure surfaced" (didHit && case closed of Left _ -> True; _ -> False)
+    Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.PowerLoss)
+    crash <- try (FS.listDirectory fs FS.root) :: IO (Either Simulated.SimCrash [FS.FileName])
+    check "power-loss injection was reached" (case crash of Left _ -> True; _ -> False)
+    Simulated.restart control
+    summary <- Startup.open fs walDir config pid
+    check "WAL recovers after metadata sync failure" (Startup.persisted summary == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog summary)))
+
+-- A background failure must stop the session even when nobody asks to close.
+workerFailure :: IO ()
+workerFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    let tracked =
+            fs
+                { FS.openFile = \path mode ->
+                    if FS.parent path == Just walDir && mode == FS.CreateNew
+                        then fail "injected WAL provisioning failure"
+                        else FS.openFile fs path mode
+                }
+        config = WAL.defaultConfig {WAL.preparedFiles = 0}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir config pid identity
+    _ <- Runtime.withUse session $ \_ wal -> WAL.submit wal 1 (const "record") (const (pure ()))
+    let observeFailure = STM.catchSTM (Runtime.readSummary session >> STM.retry) observe
+        observe :: SomeException -> STM.STM ()
+        observe _ = pure ()
+    await "background terminal failure" (STM.atomically observeFailure)
+    outcome <- await "failed worker cleanup" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "worker failure is surfaced" (case outcome of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
+extensionDrain :: IO ()
+extensionDrain = do
+    (fs, _) <- Simulated.newSimulatedFS
+    frozen <- STM.newTVarIO False
+    drained <- STM.newTVarIO False
+    stopped <- STM.newTVarIO False
+    let worker = Service.Worker "fixture-extension" (STM.atomically (STM.readTVar stopped >>= STM.check))
+        extension = Runtime.Extension [worker] (STM.writeTVar frozen True) (\_ -> STM.readTVar drained >>= STM.check) (STM.writeTVar stopped True)
+        factory _ _ = pure [extension]
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity factory
+    done <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar done)
+    await "extension freeze" (STM.atomically (STM.readTVar frozen >>= STM.check))
+    pending <- MVar.tryReadMVar done
+    check "extension drain blocks close" (isNothing pending)
+    STM.atomically (STM.writeTVar drained True)
+    result <- await "extension close" (MVar.takeMVar done)
+    either (throwIO :: SomeException -> IO ()) pure result
+    stoppedValue <- STM.readTVarIO stopped
+    check "extension stop committed" stoppedValue
+
+probeLock :: FilePath -> IO ()
+probeLock directory = do
+    fs <- Linux.newLinuxFS directory
+    result <- try (Startup.open fs walDir WAL.defaultConfig (pure "probe")) :: IO (Either Startup.StartupError Startup.Summary)
+    case result of
+        Left Startup.DatabaseInUse -> pure ()
+        _ -> fail "independent process acquired owned database"
+
+holdLock :: FilePath -> IO ()
+holdLock directory = do
+    fs <- Linux.newLinuxFS directory
+    _ <- Runtime.create fs walDir WAL.defaultConfig (pure "child") (pure (ByteString.pack [0 .. 15]))
+    putStrLn "ready"
+    IO.hFlush IO.stdout
+    STM.atomically STM.retry
+
+linuxProcesses :: IO ()
+linuxProcesses = do
+    base <- Directory.getTemporaryDirectory
+    pid <- Process.getProcessID
+    executable <- Environment.getExecutablePath
+    let parentDir = base FilePath.</> ("convent-runtime-" ++ show pid)
+        ownedDir = parentDir FilePath.</> "owned"
+        deathDir = parentDir FilePath.</> "death"
+    bracket (Directory.createDirectory parentDir >> pure parentDir) Directory.removePathForcibly $ \_ -> do
+        Directory.createDirectory ownedDir
+        fs <- Linux.newLinuxFS ownedDir
+        session <- Runtime.create fs walDir WAL.defaultConfig (pure "parent") (pure (ByteString.pack [0 .. 15]))
+        probe <- Process.forkProcess (Process.executeFile executable True ["--probe-lock", ownedDir] Nothing)
+        probeStatus <- await "independent process probe" (Process.getProcessStatus True False probe)
+        check "separate exec cannot acquire held lock" (probeStatus == Just (Process.Exited ExitSuccess))
+        Runtime.close session
+        _ <- Startup.open fs walDir WAL.defaultConfig (pure "parent")
+        Directory.createDirectory deathDir
+        (readEnd, writeEnd) <- PosixIO.createPipe
+        child <- Process.forkProcess $ do
+            PosixIO.closeFd readEnd
+            _ <- PosixIO.dupTo writeEnd PosixIO.stdOutput
+            PosixIO.closeFd writeEnd
+            Process.executeFile executable True ["--hold-lock", deathDir] Nothing
+        PosixIO.closeFd writeEnd
+        stream <- PosixIO.fdToHandle readEnd
+        ready <- await "child owner ready" (IO.hGetLine stream)
+        check "child initialized" (ready == "ready")
+        childFS <- Linux.newLinuxFS deathDir
+        contention <- try (Startup.open childFS walDir WAL.defaultConfig (pure "parent")) :: IO (Either Startup.StartupError Startup.Summary)
+        check "child owns lock" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
+        Signals.signalProcess Signals.sigKILL child
+        status <- await "owner death" (Process.getProcessStatus True False child)
+        check "owner was killed" (case status of Just (Process.Terminated _ _) -> True; _ -> False)
+        IO.hClose stream
+        reopened <- Startup.open childFS walDir WAL.defaultConfig (pure "parent")
+        check "lock reacquired after owner death" (Startup.persisted reopened == WSID 0)

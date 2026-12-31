@@ -267,8 +267,9 @@ release = Queue.release
 readPersisted :: WAL -> STM WSID
 readPersisted wal = checkFailure wal >> Metadata.readPersisted (metadata wal)
 
--- | Atomically bar later admissions, capture the final assigned WSID and wake
--- the dispatcher so that a partially filled batch does not wait for its timer.
+{- | Atomically bar later admissions, capture the final assigned WSID and wake
+the dispatcher so that a partially filled batch does not wait for its timer.
+-}
 freezeAdmissions :: WAL -> STM WSID
 freezeAdmissions wal = do
     checkFailure wal
