@@ -250,6 +250,7 @@ tests = do
     extensionDrain
     heldUserOnFailure
     partialLaunch
+    pendingSubmissionAtClose
     linuxProcesses
     putStrLn "runtime tests passed"
 
@@ -818,19 +819,30 @@ extensionDrain = do
     frozen <- STM.newTVarIO False
     drained <- STM.newTVarIO False
     stopped <- STM.newTVarIO False
-    let worker = Service.Worker "fixture-extension" (STM.atomically (STM.readTVar stopped >>= STM.check))
+    joinEntered <- MVar.newEmptyMVar
+    joinRelease <- MVar.newEmptyMVar
+    let worker = Service.Worker "fixture-extension" (STM.atomically (STM.readTVar stopped >>= STM.check) >> MVar.putMVar joinEntered () >> MVar.takeMVar joinRelease)
         extension = Runtime.Extension [worker] (STM.writeTVar frozen True) (\_ -> STM.readTVar drained >>= STM.check) (STM.writeTVar stopped True)
         factory _ _ = pure [extension]
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
     session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity factory
     done <- MVar.newEmptyMVar
-    _ <- forkFinally (Runtime.close session) (MVar.putMVar done)
+    closer <- forkFinally (Runtime.close session) (MVar.putMVar done)
     await "extension freeze" (STM.atomically (STM.readTVar frozen >>= STM.check))
     pending <- MVar.tryReadMVar done
     check "extension drain blocks close" (isNothing pending)
     STM.atomically (STM.writeTVar drained True)
-    result <- await "extension close" (MVar.takeMVar done)
+    await "extension worker join" (MVar.takeMVar joinEntered)
+    killThread closer
+    cancelled <- await "cancelled joining closer" (MVar.takeMVar done)
+    check "joining closer can be cancelled" (case cancelled of Left _ -> True; _ -> False)
+    contention <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "ownership retained while worker joins" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
+    next <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar next)
+    MVar.putMVar joinRelease ()
+    result <- await "extension close" (MVar.takeMVar next)
     either (throwIO :: SomeException -> IO ()) pure result
     stoppedValue <- STM.readTVarIO stopped
     check "extension stop committed" stoppedValue
@@ -907,6 +919,35 @@ partialLaunch = do
     check "launch failure is surfaced" (case failed of Left _ -> True; _ -> False)
     _ <- Startup.open second walDir WAL.defaultConfig pid
     pure ()
+
+pendingSubmissionAtClose :: IO ()
+pendingSubmissionAtClose = do
+    (fs, _) <- Simulated.newSimulatedFS
+    let pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create fs walDir WAL.defaultConfig pid identity
+    preparing <- MVar.newEmptyMVar
+    resume <- MVar.newEmptyMVar
+    result <- MVar.newEmptyMVar
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \_ _ -> do
+                MVar.putMVar preparing ()
+                MVar.takeMVar resume
+                Runtime.handoff session 1 (const "not submitted") (const (pure ())) (const (pure ()))
+            )
+            (MVar.putMVar result)
+    await "preparing before freeze" (MVar.takeMVar preparing)
+    closeDone <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeDone)
+    await "freeze before submission" (STM.atomically (Runtime.awaitClosing session))
+    MVar.putMVar resume ()
+    submission <- await "unsubmitted attempt" (MVar.takeMVar result)
+    check "unsubmitted preparation is closed without a WSID" (case submission of Right WAL.Closed -> True; _ -> False)
+    closed <- await "close after unsubmitted attempt" (MVar.takeMVar closeDone)
+    either (throwIO :: SomeException -> IO ()) pure closed
+    scan <- Metadata.inspectReclamation fs
+    check "unsubmitted attempt leaves P at zero" (Metadata.scanCovered scan == WSID 0)
 
 probeLock :: FilePath -> IO ()
 probeLock directory = do
