@@ -61,6 +61,8 @@ tests = do
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
     paths <- MVar.newMVar []
+    lockCount <- STM.newTVarIO (0 :: Int)
+    recoveryCount <- STM.newTVarIO (0 :: Int)
     armed <- STM.newTVarIO False
     walGate <- STM.newTVarIO False
     cellGate <- STM.newTVarIO False
@@ -85,6 +87,7 @@ tests = do
         tracked =
             fs
                 { FS.openFile = \path mode -> do
+                    when (path == metadataPath && mode == FS.ReadOnly) (STM.atomically (STM.modifyTVar' recoveryCount (+ 1)))
                     handle <- FS.openFile fs path mode
                     MVar.modifyMVar_ paths (pure . ((handle, path) :))
                     pure handle
@@ -95,6 +98,9 @@ tests = do
                         when shouldWait (MVar.putMVar lockEntered () >> MVar.takeMVar lockRelease)
                     FS.closeFile fs handle
                     MVar.modifyMVar_ paths (pure . filter ((/= handle) . fst))
+                , FS.lockExclusive = \handle -> do
+                    STM.atomically (STM.modifyTVar' lockCount (+ 1))
+                    FS.lockExclusive fs handle
                 , FS.syncFile = \handle -> do
                     current <- MVar.readMVar paths
                     let path = lookup handle current
@@ -112,6 +118,8 @@ tests = do
     admitted <- MVar.newEmptyMVar
     durable <- MVar.newEmptyMVar
     proceed <- MVar.newEmptyMVar
+    reported <- MVar.newEmptyMVar
+    releaseLease <- MVar.newEmptyMVar
     fixtureDone <- MVar.newEmptyMVar
     closeDone <- MVar.newEmptyMVar
     _ <-
@@ -136,7 +144,14 @@ tests = do
                 CatalogStore.writeLifecycle tracked 1 wsid content
                 value <- right (Cell.snapshot 0 "initial")
                 Cell.install tracked bound value
-                STM.atomically (WAL.reportReadDurable wal' 1 wsid)
+                (entries, lease) <- WAL.acquireRange wal' 1 (WSID 0) wsid
+                check "lease retains admitted record" (map WAL.entryWSID entries == [wsid])
+                ( do
+                        STM.atomically (WAL.reportReadDurable wal' 1 wsid)
+                        MVar.putMVar reported ()
+                        MVar.takeMVar releaseLease
+                    )
+                    `Exception.finally` STM.atomically (WAL.release lease)
             )
             (MVar.putMVar fixtureDone)
     (wal, _, _, _, _) <- await "admission" (MVar.readMVar admitted)
@@ -157,6 +172,10 @@ tests = do
     atCell <- MVar.tryReadMVar closeDone
     check "close waits during Cell sync" (isNothing atCell)
     MVar.putMVar cellRelease ()
+    await "read durable report" (MVar.takeMVar reported)
+    status <- STM.atomically (WAL.status wal (WSID 1))
+    check "reclamation advances while lease is held" (status == WAL.Reclaimed)
+    MVar.putMVar releaseLease ()
     fixture <- await "fixture completion" (MVar.takeMVar fixtureDone)
     either (throwIO :: SomeException -> IO ()) pure fixture
     await "metadata sync" (MVar.takeMVar metadataEntered)
@@ -177,6 +196,8 @@ tests = do
     MVar.putMVar lockRelease ()
     closed <- await "close" (MVar.takeMVar closeDone)
     either (throwIO :: SomeException -> IO ()) pure closed
+    counts <- STM.atomically ((,) <$> STM.readTVar lockCount <*> STM.readTVar recoveryCount)
+    check "one ownership acquisition and one recovery" (counts == (1, 1))
     scan <- Metadata.inspectReclamation fs
     check "close forced P before reopen" (Metadata.scanCovered scan == WSID 1)
     summary <- Startup.open fs walDir config pid
@@ -184,6 +205,14 @@ tests = do
     bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
     value <- Cell.open fs bound
     check "real Cell survives reopen" (Cell.snapshotBytes value == "initial")
+    let reclamationPath = FS.root FS.</> either error id (FS.fileName "reclamation.dat")
+    beforeRecoveredClose <- FS.readEntireFile fs reclamationPath
+    recoveredSession <- Runtime.open fs walDir config pid
+    recoveredSnapshot <- STM.atomically (Runtime.readSummary recoveredSession)
+    check "live recovered frontier" (Startup.persisted recoveredSnapshot == WSID 1)
+    await "already persisted close" (Runtime.close recoveredSession)
+    afterRecoveredClose <- FS.readEntireFile fs reclamationPath
+    check "equal nonzero P does not append" (beforeRecoveredClose == afterRecoveredClose)
     cancelledHandoff
     metadataSyncFailure
     requiredFailures
