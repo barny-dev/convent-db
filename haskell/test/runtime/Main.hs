@@ -283,6 +283,40 @@ cancelledHandoff = do
     killThread opener
     openResult <- await "cancelled live opener" (MVar.takeMVar openDone)
     check "cancelled opener did not return a handle" (case openResult of Left _ -> True; _ -> False)
+    metadataHandles <- MVar.newMVar []
+    metadataSyncs <- STM.newTVarIO (0 :: Int)
+    metadataEntered <- MVar.newEmptyMVar
+    metadataGate <- MVar.newEmptyMVar
+    recoveredDone <- MVar.newEmptyMVar
+    let metadataPath = FS.root FS.</> file "reclamation.dat"
+        gatedMetadata =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ metadataHandles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ metadataHandles (pure . filter ((/= handle) . fst))
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar metadataHandles
+                    count <-
+                        if lookup handle current == Just metadataPath
+                            then STM.atomically (STM.modifyTVar' metadataSyncs (+ 1) >> STM.readTVar metadataSyncs)
+                            else pure 0
+                    when (count == 2) (MVar.putMVar metadataEntered () >> MVar.takeMVar metadataGate)
+                    FS.syncFile fs handle
+                }
+    _ <- forkFinally (Runtime.open gatedMetadata walDir WAL.defaultConfig pid) (MVar.putMVar recoveredDone)
+    await "forced startup metadata sync" (MVar.takeMVar metadataEntered)
+    early <- MVar.tryReadMVar recoveredDone
+    check "no handle before forced startup sync" (isNothing early)
+    duringForce <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "ownership retained during forced startup sync" (case duringForce of Left Startup.DatabaseInUse -> True; _ -> False)
+    MVar.putMVar metadataGate ()
+    reopenedResult <- await "live recovered session" (MVar.takeMVar recoveredDone)
+    reopened <- either (throwIO :: SomeException -> IO Runtime.Session) pure reopenedResult
+    Runtime.close reopened
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "durable admitted history survives failure" (Startup.persisted recovered == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog recovered)))
 

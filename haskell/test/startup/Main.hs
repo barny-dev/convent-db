@@ -456,6 +456,8 @@ testDelete = do
                 }
     failure <- try (Startup.open failingCleanup walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
     check "failed cleanup blocks access" (either (const True) (const False) failure)
+    liveFailure <- try (Runtime.open failingCleanup walDir WAL.defaultConfig pid) :: IO (Either SomeException Runtime.Session)
+    check "failed cleanup blocks live access" (either (const True) (const False) liveFailure)
     scan <- Metadata.inspectReclamation fs
     check "cleanup may fail after persisted frontier advances" (Metadata.scanCovered scan == WSID 5)
     installed <- IORef.readIORef seen
@@ -730,9 +732,11 @@ testCreationFailures = do
         FS.syncFile ack file
     before <- FS.readEntireFile ack reclamation
     corrupt <- try (Startup.open ack walDir WAL.defaultConfig pid) :: IO (Either SomeException Startup.Summary)
+    corruptLive <- try (Runtime.open ack walDir WAL.defaultConfig pid) :: IO (Either SomeException Runtime.Session)
     corruptCreate <- try (Startup.create ack walDir WAL.defaultConfig pid (fail "identity requested for malformed bootstrap")) :: IO (Either Metadata.MetadataError Startup.Summary)
     afterReclamation <- FS.readEntireFile ack reclamation
     check "invalid bootstrap fails before recovery" (either (const True) (const False) corrupt && before == afterReclamation)
+    check "invalid bootstrap blocks live access" (either (const True) (const False) corruptLive)
     check "invalid bootstrap is not already-created" (case corruptCreate of Left Metadata.InvalidBootstrap -> True; _ -> False)
     let prefix = ByteString.take 8 originalBootstrap <> ByteString.pack [2, 0, 0, 0] <> ByteString.take 16 (ByteString.drop 12 originalBootstrap)
         checksum = CRC32C.crc32c prefix
