@@ -9,6 +9,7 @@ module ConventDB.Runtime.Internal
     , readSummary
     , withUse
     , handoff
+    , awaitClosing
     ) where
 
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
@@ -128,6 +129,9 @@ checkTerminal session = do
 
 guarded :: Session -> STM a -> STM a
 guarded session action = checkTerminal session >> action
+
+awaitClosing :: Session -> STM ()
+awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . maybe False (const True)
 
 -- | Admission is frozen in the same commit that captures the final WSID.
 -- The dedicated owner finishes cleanup even if this caller is cancelled.
