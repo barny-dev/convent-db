@@ -9,6 +9,7 @@ import Control.Exception (SomeException, bracket, throwIO, try)
 import Control.Exception qualified as Exception
 import Control.Monad (forM_, unless, when)
 import ConventDB.Catalog qualified as Catalog
+import ConventDB.Catalog.Page qualified as Page
 import ConventDB.Catalog.Store qualified as CatalogStore
 import ConventDB.Cell qualified as Cell
 import ConventDB.FS qualified as FS
@@ -18,6 +19,7 @@ import ConventDB.Metadata qualified as Metadata
 import ConventDB.Runtime.Internal qualified as Runtime
 import ConventDB.Service qualified as Service
 import ConventDB.Startup qualified as Startup
+import ConventDB.Storage.Content qualified as Content
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
@@ -131,8 +133,14 @@ tests = do
                         Right (bytes, _, _) -> bytes
                         Left err -> error err
                 result <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> do
-                    (_, root, content) <- right (Catalog.materialize wsid plan)
-                    descriptor <- maybe (fail "missing descriptor") pure (Catalog.retainedLookup 1 root)
+                    (bytes, root, _) <- right (Catalog.materialize wsid plan)
+                    content <- right (Content.decode 1 wsid bytes)
+                    descriptor <- case content of
+                        Content.Create (Content.CatalogCreate slot page _) _ -> case drop slot (Page.descriptors page) of
+                            Just descriptor : _ -> pure descriptor
+                            _ -> fail "missing decoded descriptor"
+                        _ -> fail "unexpected decoded content"
+                    check "decoded descriptor matches admitted catalog" (Catalog.retainedLookup 1 root == Just descriptor)
                     bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
                     state <- right (Cell.initial bound wsid "initial")
                     MVar.putMVar admitted (wal, wsid, content, bound, state)
