@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-31T21:02:01+01:00`
+`2026-12-31T21:12:33+01:00`
 
 These notes describe shared Haskell component contracts and the current in-process session. Ordinary request scheduling and live storage operations remain integration work.
 
@@ -186,4 +186,4 @@ integration and verification of durable tombstones, exclusive access, durable
 physical removal and exact-identity reuse gates. Integrated runtime writes,
 publication ordering and catalog and Cell reconstruction remain to be checked.
 
-The runtime suite uses a private fixture to submit a real CREATE, synchronize its catalog and Cell files, report read durability and close with long WAL and metadata timers. It gates WAL, Cell and metadata synchronization and the lock finalizer, and checks P before reopening. It also checks terminal worker, WAL write and sync, Cell sync, metadata append and sync, compaction and late WAL descriptor-close failures, with recovery after simulated power loss where applicable. Ordinary request scheduling, real caller operations, live cleanup, additional cancellation windows and the complete failure matrix still need integrated validation.
+The runtime suite uses a private fixture to submit a real CREATE, synchronize its catalog and Cell files, report read durability and close with long WAL and metadata timers. It gates WAL, Cell and metadata synchronization and the lock finalizer, holds a retrieval lease across R advancement, and checks P before reopening. A separate race advances the close target while an earlier metadata capture is in flight. It also checks terminal worker, WAL write and sync, Cell sync, metadata append and sync, compaction and late WAL descriptor-close failures, with recovery after simulated power loss where applicable. Ordinary request scheduling, real caller operations, live cleanup, additional cancellation windows and the complete failure matrix still need integrated validation.
