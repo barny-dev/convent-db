@@ -7,8 +7,8 @@ library
   exposed-modules: ConventDB.FS, ConventDB.FS.Linux, ConventDB.FS.Simulated,
                    ConventDB.WSID, ConventDB.CRC32C, ConventDB.Service, ConventDB.Metadata, ConventDB.WAL,
                    ConventDB.Catalog, ConventDB.Catalog.Page, ConventDB.Catalog.Store, ConventDB.Storage.Content,
-                   ConventDB.Cell, ConventDB.Cell.Codec, ConventDB.Cell.State, ConventDB.Cell.Store, ConventDB.Cell.Recovery, ConventDB.Startup
-  other-modules: ConventDB.Cell.Types, ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
+                   ConventDB.Cell, ConventDB.Cell.Codec, ConventDB.Cell.State, ConventDB.Cell.Store, ConventDB.Cell.Recovery, ConventDB.Startup, ConventDB.Runtime
+  other-modules: ConventDB.Runtime.Internal, ConventDB.Startup.Internal, ConventDB.Cell.Types, ConventDB.FS.Linux.Native, ConventDB.Metadata.Codec,
                  ConventDB.Metadata.Store, ConventDB.Metadata.Runtime, ConventDB.WAL.Codec, ConventDB.WAL.Queue, ConventDB.WAL.FileExecutor, ConventDB.WAL.FilePool, ConventDB.WAL.FileProgress, ConventDB.WAL.Completion, ConventDB.WAL.Dispatch, ConventDB.WAL.Recovery
   hs-source-dirs: src
   build-depends: base >=4.14 && <5, bytestring, directory, filepath, containers, unix, binary, stm, array

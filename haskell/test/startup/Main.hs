@@ -17,6 +17,7 @@ import ConventDB.FS qualified as FS
 import ConventDB.FS.Linux qualified as Linux
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Metadata qualified as Metadata
+import ConventDB.Runtime qualified as Runtime
 import ConventDB.Service qualified as Service
 import ConventDB.Startup qualified as Startup
 import ConventDB.Storage.Content (CatalogCreate (CatalogCreate), Codec (encodeValue), Content (Create), StorageCodecs (changeCodec))
@@ -158,7 +159,30 @@ main = do
     testGrowthBoundary
     testReuse
     testLinux
+    testLiveSession
     putStrLn "startup integration passed"
+
+testLiveSession :: IO ()
+testLiveSession = do
+    (fs, _) <- Simulated.newSimulatedFS
+    session <- Runtime.create fs walDir WAL.defaultConfig pid identity
+    summary <- STM.atomically (Runtime.readSummary session)
+    check "live empty frontier" (Startup.persisted summary == WSID 0)
+    let lockPath = FS.root FS.</> either error id (FS.fileName "db.lock")
+    before <- FS.readEntireFile fs lockPath
+    contention <- try (Startup.open fs walDir WAL.defaultConfig (pure "other")) :: IO (Either Startup.StartupError Startup.Summary)
+    after <- FS.readEntireFile fs lockPath
+    check "live session retains lock and PID" (case contention of Left Startup.DatabaseInUse -> before == after; _ -> False)
+    closeA <- MVar.newEmptyMVar
+    closeB <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeA)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeB)
+    joined <- Timeout.timeout 5000000 ((,) <$> MVar.takeMVar closeA <*> MVar.takeMVar closeB)
+    check "concurrent close completes" (case joined of Just (Right (), Right ()) -> True; _ -> False)
+    reopened <- Runtime.open fs walDir WAL.defaultConfig pid
+    Runtime.close reopened
+    startup <- Startup.open fs walDir WAL.defaultConfig pid
+    check "ownership released after close" (Startup.persisted startup == WSID 0)
 
 testLock :: FS.FS f -> IO ()
 testLock fs = do

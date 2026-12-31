@@ -26,6 +26,7 @@ module ConventDB.WAL
     , freezeAdmissions
     , awaitReclaimed
     , requestPersist
+    , awaitFailure
     , requestStop
     , awaitStopped
     ) where
@@ -180,6 +181,9 @@ supervise wal worker = Worker (Service.workerName worker) $ do
 
 checkFailure :: WAL -> STM ()
 checkFailure wal = STM.readTVar (failure wal) >>= (`for_` STM.throwSTM)
+
+awaitFailure :: WAL -> STM SomeException
+awaitFailure wal = STM.readTVar (failure wal) >>= maybe STM.retry pure
 
 submit :: WAL -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO Queue.SubmitResult
 submit wal suid build hook = Queue.submit (staging wal) suid build (\wsid -> checkFailure wal >> hook wsid)
