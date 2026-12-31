@@ -15,6 +15,7 @@ module ConventDB.Runtime.Internal
     , openWith
     , guarded
     , createWithLaunchHook
+    , failExecution
     ) where
 
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
@@ -173,6 +174,9 @@ checkTerminal session = do
 
 guarded :: Session -> STM a -> STM a
 guarded session action = checkTerminal session >> action
+
+failExecution :: Session -> SomeException -> STM ()
+failExecution session err = void (STM.tryPutTMVar (terminal session) err)
 
 awaitClosing :: Session -> STM ()
 awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . isJust

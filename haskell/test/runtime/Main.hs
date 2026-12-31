@@ -6,7 +6,8 @@ import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (SomeException, bracket, throwIO, try)
-import Control.Monad (unless, when)
+import Control.Exception qualified as Exception
+import Control.Monad (forM_, unless, when)
 import ConventDB.Catalog qualified as Catalog
 import ConventDB.Catalog.Store qualified as CatalogStore
 import ConventDB.Cell qualified as Cell
@@ -20,6 +21,7 @@ import ConventDB.Startup qualified as Startup
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
+import Data.List (isPrefixOf)
 import Data.Maybe (isJust, isNothing)
 import System.Directory qualified as Directory
 import System.Environment qualified as Environment
@@ -184,6 +186,8 @@ tests = do
     check "real Cell survives reopen" (Cell.snapshotBytes value == "initial")
     cancelledHandoff
     metadataSyncFailure
+    requiredFailures
+    compactionFailure
     lateDescriptorFailure
     workerFailure
     extensionDrain
@@ -319,6 +323,153 @@ metadataSyncFailure = do
     Simulated.restart control
     summary <- Startup.open fs walDir config pid
     check "WAL recovers after metadata sync failure" (Startup.persisted summary == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog summary)))
+
+-- Faults target a specific path and phase while other operations remain live.
+requiredFailures :: IO ()
+requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append"] $ \phase -> do
+    (fs, control) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    armed <- STM.newTVarIO False
+    hit <- STM.newTVarIO False
+    let file name = either error id (FS.fileName name)
+        metadataPath = FS.root FS.</> file "reclamation.dat"
+        cellPath = FS.root FS.</> file "su" FS.</> file "0000000000000001" FS.</> file "state.dat"
+        shouldFail expected = STM.atomically $ do
+            enabled <- STM.readTVar armed
+            if enabled && phase == expected then STM.writeTVar hit True >> pure True else pure False
+        inject expected action = do
+            injectNow <- shouldFail expected
+            if injectNow then fail ("injected " ++ expected) else action
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                , FS.writeAt = \handle offset@(FS.Offset position) bytes -> do
+                    current <- MVar.readMVar handles
+                    let path = lookup handle current
+                        write = FS.writeAt fs handle offset bytes
+                    if maybe False (\p -> FS.parent p == Just walDir) path && position >= 36
+                        then inject "wal-write" write
+                        else if path == Just metadataPath && position >= 20 then inject "metadata-append" write else write
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    let path = lookup handle current
+                    FS.Size size <- FS.getFileSize fs handle
+                    let sync = FS.syncFile fs handle
+                    if maybe False (\p -> FS.parent p == Just walDir) path && size > 36
+                        then inject "wal-sync" sync
+                        else if path == Just cellPath then inject "cell-sync" sync else sync
+                }
+        config = WAL.defaultConfig {WAL.preparedFiles = 0, WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 60000000}}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir config pid identity
+    STM.atomically (STM.writeTVar armed True)
+    submitted <- MVar.newEmptyMVar
+    fixtureDone <- MVar.newEmptyMVar
+    let failSession :: SomeException -> IO ()
+        failSession err = STM.atomically (Runtime.failExecution session err) >> throwIO err
+        fixture = Runtime.withUse session $ \summary wal -> do
+            plan <- right (Catalog.prepareCreate 1 1 1 "required" (Startup.catalog summary))
+            let build wsid = case Catalog.materialize wsid plan of
+                    Right (bytes, _, _) -> bytes
+                    Left err -> error err
+            _ <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> MVar.putMVar submitted wsid
+            wsid <- MVar.readMVar submitted
+            STM.atomically (Runtime.guarded session (WAL.awaitDurable wal wsid))
+            (_, root, content) <- right (Catalog.materialize wsid plan)
+            descriptor <- maybe (fail "missing failure descriptor") pure (Catalog.retainedLookup 1 root)
+            bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+            CatalogStore.writeLifecycle tracked 1 wsid content
+            value <- right (Cell.snapshot 0 "required")
+            Cell.install tracked bound value
+            STM.atomically (WAL.reportReadDurable wal 1 wsid)
+    _ <- forkFinally (fixture `Exception.catch` failSession) (MVar.putMVar fixtureDone)
+    _ <- await (phase ++ " admission") (MVar.readMVar submitted)
+    closed <- await (phase ++ " close") (try (Runtime.close session) :: IO (Either SomeException ()))
+    _ <- await (phase ++ " fixture") (MVar.takeMVar fixtureDone)
+    wasHit <- STM.readTVarIO hit
+    check (phase ++ " failed the execution") (wasHit && case closed of Left _ -> True; _ -> False)
+    Simulated.injectFault control "listDirectory" 1 (Simulated.CrashBefore Simulated.PowerLoss)
+    crash <- try (FS.listDirectory fs FS.root) :: IO (Either Simulated.SimCrash [FS.FileName])
+    check (phase ++ " power loss reached") (case crash of Left _ -> True; _ -> False)
+    Simulated.restart control
+    summary <- Startup.open fs walDir config pid
+    when (phase `elem` ["cell-sync", "metadata-append"]) $
+        check (phase ++ " retains prior durable WAL") (Startup.persisted summary == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog summary)))
+
+-- Compaction may already be in progress when close reaches its P barrier.
+compactionFailure :: IO ()
+compactionFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    entered <- MVar.newEmptyMVar
+    release <- MVar.newEmptyMVar
+    let isCompaction path = case reverse (FS.pathComponents path) of
+            name : _ -> "reclamation.dat.tmp." `isPrefixOf` FS.fileNameString name
+            [] -> False
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    case lookup handle current of
+                        Just path | isCompaction path -> MVar.putMVar entered () >> MVar.takeMVar release >> fail "injected compaction sync failure"
+                        _ -> FS.syncFile fs handle
+                }
+        config = WAL.defaultConfig {WAL.metadataConfig = Metadata.Config 60000000 1}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir config pid identity
+    fixtureDone <- MVar.newEmptyMVar
+    walHandle <- MVar.newEmptyMVar
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "compact" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                _ <- Runtime.handoff session 1 build (const (pure ())) (const (pure ()))
+                STM.atomically (WAL.awaitDurable wal (WSID 1))
+                (_, root, content) <- right (Catalog.materialize (WSID 1) plan)
+                descriptor <- maybe (fail "missing compact descriptor") pure (Catalog.retainedLookup 1 root)
+                bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                CatalogStore.writeLifecycle tracked 1 (WSID 1) content
+                value <- right (Cell.snapshot 0 "compact")
+                Cell.install tracked bound value
+                STM.atomically (WAL.reportReadDurable wal 1 (WSID 1))
+                MVar.putMVar walHandle wal
+                STM.atomically (WAL.requestPersist wal)
+            )
+            (MVar.putMVar fixtureDone)
+    wal <- await "compaction fixture" (MVar.takeMVar walHandle)
+    fixture <- await "compaction fixture completion" (MVar.takeMVar fixtureDone)
+    either (throwIO :: SomeException -> IO ()) pure fixture
+    await "compaction sync reached" (MVar.takeMVar entered)
+    before <- STM.atomically (WAL.readPersisted wal)
+    check "P published before compaction" (before == WSID 1)
+    done <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar done)
+    await "compaction close freeze" (STM.atomically (Runtime.awaitClosing session))
+    pending <- MVar.tryReadMVar done
+    check "close waits for compaction" (isNothing pending)
+    MVar.putMVar release ()
+    outcome <- await "compaction failure close" (MVar.takeMVar done)
+    check "compaction failure forbids success" (case outcome of Left _ -> True; _ -> False)
+    summary <- Startup.open fs walDir config pid
+    check "compaction failure preserves published P" (Startup.persisted summary == WSID 1)
 
 -- Descriptor close is part of shutdown, even after the data barriers pass.
 lateDescriptorFailure :: IO ()
