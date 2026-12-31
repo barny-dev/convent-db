@@ -245,6 +245,8 @@ tests = do
     capturedFrontierRace
     lateDescriptorFailure
     workerFailure
+    unexpectedWorkerReturn
+    retrievalFailure
     extensionDrain
     heldUserOnFailure
     partialLaunch
@@ -415,7 +417,7 @@ metadataSyncFailure = do
 
 -- Faults target a specific path and phase while other operations remain live.
 requiredFailures :: IO ()
-requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append"] $ \phase -> do
+requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append", "metadata-close"] $ \phase -> do
     (fs, control) <- Simulated.newSimulatedFS
     handles <- MVar.newMVar []
     armed <- STM.newTVarIO False
@@ -436,8 +438,10 @@ requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append
                     MVar.modifyMVar_ handles (pure . ((handle, path) :))
                     pure handle
                 , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
                     FS.closeFile fs handle
                     MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                    when (lookup handle current == Just metadataPath) (inject "metadata-close" (pure ()))
                 , FS.writeAt = \handle offset@(FS.Offset position) bytes -> do
                     current <- MVar.readMVar handles
                     let path = lookup handle current
@@ -489,7 +493,7 @@ requiredFailures = forM_ ["wal-write", "wal-sync", "cell-sync", "metadata-append
     check (phase ++ " power loss reached") (case crash of Left _ -> True; _ -> False)
     Simulated.restart control
     summary <- Startup.open fs walDir config pid
-    when (phase `elem` ["cell-sync", "metadata-append"]) $
+    when (phase `elem` ["cell-sync", "metadata-append", "metadata-close"]) $
         check (phase ++ " retains prior durable WAL") (Startup.persisted summary == WSID 1 && isJust (Catalog.retainedLookup 1 (Startup.catalog summary)))
 
 -- Compaction may already be in progress when close reaches its P barrier.
@@ -729,6 +733,84 @@ workerFailure = do
     check "worker failure is surfaced" (case outcome of Left _ -> True; _ -> False)
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
+
+unexpectedWorkerReturn :: IO ()
+unexpectedWorkerReturn = do
+    (fs, _) <- Simulated.newSimulatedFS
+    release <- MVar.newEmptyMVar
+    let worker = Service.Worker "early-return" (MVar.takeMVar release)
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    MVar.putMVar release ()
+    let observeFailure = STM.catchSTM (Runtime.readSummary session >> STM.retry) observe
+        observe :: SomeException -> STM.STM ()
+        observe _ = pure ()
+    await "unexpected worker return" (STM.atomically observeFailure)
+    result <- await "unexpected worker cleanup" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "premature normal return is terminal" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
+-- A retrieval failure must terminate the execution even when no close request
+-- initiated the failure, and it must release the failed retrieval's lease.
+retrievalFailure :: IO ()
+retrievalFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    armed <- STM.newTVarIO False
+    hit <- STM.newTVarIO False
+    let tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                , FS.readAt = \handle offset@(FS.Offset position) size -> do
+                    current <- MVar.readMVar handles
+                    inject <- STM.atomically $ do
+                        enabled <- STM.readTVar armed
+                        if enabled && position >= 36 && maybe False (\p -> FS.parent p == Just walDir) (lookup handle current)
+                            then STM.writeTVar hit True >> pure True
+                            else pure False
+                    if inject then fail "injected WAL retrieval failure" else FS.readAt fs handle offset size
+                }
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create tracked walDir WAL.defaultConfig pid identity
+    callerDone <- MVar.newEmptyMVar
+    installed <- MVar.newEmptyMVar
+    _ <-
+        forkFinally
+            ( Runtime.withUse session $ \summary wal -> do
+                plan <- right (Catalog.prepareCreate 1 1 1 "retrieval" (Startup.catalog summary))
+                let build wsid = case Catalog.materialize wsid plan of
+                        Right (bytes, _, _) -> bytes
+                        Left err -> error err
+                _ <- Runtime.handoff session 1 build (const (pure ())) $ \wsid -> do
+                    (_, root, _) <- right (Catalog.materialize wsid plan)
+                    descriptor <- maybe (fail "missing retrieval descriptor") pure (Catalog.retainedLookup 1 root)
+                    bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                    state <- right (Cell.initial bound wsid "retrieval")
+                    MVar.putMVar installed state
+                _ <- MVar.readMVar installed
+                STM.atomically (WAL.awaitDurable wal (WSID 1))
+                STM.atomically (STM.writeTVar armed True)
+                _ <- WAL.acquireRange wal 1 (WSID 0) (WSID 1)
+                fail "retrieval unexpectedly succeeded"
+            )
+            (MVar.putMVar callerDone)
+    caller <- await "failed retrieval" (MVar.takeMVar callerDone)
+    wasHit <- STM.readTVarIO hit
+    check "retrieval fault reached caller" (wasHit && case caller of Left _ -> True; _ -> False)
+    result <- await "retrieval failure cleanup" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "retrieval failure terminates session" (case result of Left _ -> True; _ -> False)
+    recovered <- Startup.open fs walDir WAL.defaultConfig pid
+    check "retrieval failure preserves durable WAL" (Startup.persisted recovered == WSID 1)
 
 extensionDrain :: IO ()
 extensionDrain = do
