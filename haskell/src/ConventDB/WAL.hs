@@ -58,6 +58,7 @@ import ConventDB.WSID (WSID)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
+import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Numeric.Natural (Natural)
 
@@ -185,7 +186,7 @@ awaitFailure wal = STM.readTVar (failure wal) >>= maybe STM.retry pure
 failExecution :: WAL -> SomeException -> STM ()
 failExecution wal err = do
     current <- STM.readTVar (failure wal)
-    let cause = maybe err id current
+    let cause = fromMaybe err current
     case current of
         Nothing -> STM.writeTVar (failure wal) (Just cause)
         Just _ -> pure ()

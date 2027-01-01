@@ -62,23 +62,25 @@ data Running = Running !ThreadId !(STM.TMVar (Either SomeException ()))
 data WorkerFailure = WorkerFailure String SomeException deriving (Show)
 instance Exception.Exception WorkerFailure
 
-type OwnedStartup = (Summary -> Service WAL -> IO ()) -> IO ()
+data AbortState = AbortOpen | AbortPending | AbortSealed
+
+type OwnedStartup = IO () -> (Summary -> Service WAL -> IO ()) -> IO ()
 
 create :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> IO Session
-create fs directory config pid identity = start (Startup.withCreate fs directory config pid identity)
+create fs directory config pid identity = start (Startup.withCreateProtected fs directory config pid identity)
 
 open :: FS f -> Path -> WAL.Config -> IO ByteString -> IO Session
-open fs directory config pid = start (Startup.withOpen fs directory config pid)
+open fs directory config pid = start (Startup.withOpenProtected fs directory config pid)
 
 createWith :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> ExtensionFactory -> IO Session
-createWith fs directory config pid identity = startWith (Startup.withCreate fs directory config pid identity)
+createWith fs directory config pid identity = startWith (Startup.withCreateProtected fs directory config pid identity)
 
 createWithLaunchHook :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Int -> IO ()) -> IO Session
 createWithLaunchHook fs directory config pid identity =
-    startWithHook (Startup.withCreate fs directory config pid identity) (\_ _ -> pure [])
+    startWithHook (Startup.withCreateProtected fs directory config pid identity) (\_ _ -> pure [])
 
 openWith :: FS f -> Path -> WAL.Config -> IO ByteString -> ExtensionFactory -> IO Session
-openWith fs directory config pid = startWith (Startup.withOpen fs directory config pid)
+openWith fs directory config pid = startWith (Startup.withOpenProtected fs directory config pid)
 
 withCreate :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Session -> IO a) -> IO a
 withCreate fs directory config pid identity = Exception.bracket (create fs directory config pid identity) close
@@ -97,19 +99,46 @@ startWithHook :: OwnedStartup -> ExtensionFactory -> (Int -> IO ()) -> IO Sessio
 startWithHook startup makeExtensions afterLaunch = Exception.mask $ \restore -> do
     ready <- STM.newEmptyTMVarIO
     done <- STM.newEmptyTMVarIO
+    abortState <- STM.newTVarIO AbortOpen
+    abortSent <- STM.newEmptyTMVarIO
+    -- Once teardown starts, prevent new aborts and acknowledge any already
+    -- claimed sender before joining workers or releasing the lock. Only the
+    -- sender's interrupt can reach this private owner during that handshake.
+    let seal = Exception.mask_ $ do
+            pending <- STM.atomically $ do
+                state <- STM.readTVar abortState
+                case state of
+                    AbortOpen -> STM.writeTVar abortState AbortSealed >> pure False
+                    AbortPending -> pure True
+                    AbortSealed -> pure False
+            let awaitSender = STM.atomically (STM.readTMVar abortSent) `Exception.catch` ignoreAbort
+                ignoreAbort :: Exception.SomeAsyncException -> IO ()
+                ignoreAbort _ = awaitSender
+            whenPending pending awaitSender
+        whenPending True action = action
+        whenPending False _ = pure ()
     owner <- forkIOWithUnmask $ \unmask -> do
-        result <- Exception.try (unmask (startup (runOwned ready done makeExtensions afterLaunch)))
+        result <- Exception.try (unmask (startup seal (runOwned seal ready done makeExtensions afterLaunch)))
         STM.atomically $ do
             void (STM.tryPutTMVar ready (const (Left (Exception.toException (userError "owner stopped before readiness"))) =<< result))
             STM.putTMVar done result
     let abandon = do
-            killThread owner
+            send <- STM.atomically $ do
+                state <- STM.readTVar abortState
+                case state of
+                    AbortOpen -> STM.writeTVar abortState AbortPending >> pure True
+                    _ -> pure False
+            -- The sender outlives a repeatedly cancelled opener; seal waits
+            -- for it before the owner can release any owned resource.
+            whenPending send $ void $ forkIOWithUnmask $ \_ -> do
+                killThread owner
+                STM.atomically (STM.putTMVar abortSent ())
             void (STM.atomically (STM.readTMVar done))
     outcome <- restore (STM.atomically (STM.readTMVar ready)) `Exception.onException` abandon
     either Exception.throwIO pure outcome
 
-runOwned :: STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeException ()) -> ExtensionFactory -> (Int -> IO ()) -> Summary -> Service WAL -> IO ()
-runOwned ready done makeExtensions afterLaunch summary service = Exception.mask $ \restore -> do
+runOwned :: IO () -> STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeException ()) -> ExtensionFactory -> (Int -> IO ()) -> Summary -> Service WAL -> IO ()
+runOwned seal ready done makeExtensions afterLaunch summary service = Exception.mask $ \restore -> do
     target <- STM.newTVarIO Nothing
     active <- STM.newTVarIO 0
     stopping <- STM.newTVarIO False
@@ -163,6 +192,7 @@ runOwned ready done makeExtensions afterLaunch summary service = Exception.mask 
             restore execute
         )
         `Exception.catch` \err -> do
+            seal
             STM.atomically (WAL.failExecution wal err)
             cancelStarted
             Exception.throwIO (err :: SomeException)
@@ -175,7 +205,7 @@ guarded :: Session -> STM a -> STM a
 guarded session action = checkTerminal session >> action
 
 failExecution :: Session -> SomeException -> STM ()
-failExecution session err = WAL.failExecution (sessionWAL session) err
+failExecution session = WAL.failExecution (sessionWAL session)
 
 awaitClosing :: Session -> STM ()
 awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . isJust
@@ -203,7 +233,7 @@ close session = do
     STM.atomically (STM.readTMVar (finished session)) >>= either Exception.throwIO pure
   where
     ignoreTerminal :: SomeException -> STM ()
-    ignoreTerminal err = WAL.failExecution (sessionWAL session) err
+    ignoreTerminal = WAL.failExecution (sessionWAL session)
 
 readSummary :: Session -> STM Summary
 readSummary session = do

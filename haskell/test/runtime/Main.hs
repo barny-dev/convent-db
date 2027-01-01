@@ -251,6 +251,7 @@ tests = do
     heldUserOnFailure
     firstExtensionFailure
     partialLaunch
+    launchFailureCancellation
     pendingSubmissionAtClose
     linuxProcesses
     putStrLn "runtime tests passed"
@@ -970,6 +971,56 @@ partialLaunch = do
     failed <- try (Runtime.createWithLaunchHook second walDir WAL.defaultConfig pid identity (\index -> when (index == 2) (fail "launch injection"))) :: IO (Either SomeException Runtime.Session)
     check "launch failure is surfaced" (case failed of Left _ -> True; _ -> False)
     _ <- Startup.open second walDir WAL.defaultConfig pid
+    pure ()
+
+-- An opener cancellation after a separate launch failure must not interrupt
+-- the owner's already-running worker teardown.
+launchFailureCancellation :: IO ()
+launchFailureCancellation = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    syncEntered <- MVar.newEmptyMVar
+    syncRelease <- MVar.newEmptyMVar
+    selected <- MVar.newEmptyMVar
+    closeEntered <- MVar.newEmptyMVar
+    closeRelease <- MVar.newEmptyMVar
+    done <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        lockPath = FS.root FS.</> file "db.lock"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.syncFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    when (maybe False (\path -> FS.parent path == Just walDir) (lookup handle current)) $ do
+                        MVar.putMVar selected handle
+                        MVar.putMVar syncEntered ()
+                        MVar.takeMVar syncRelease
+                    FS.syncFile fs handle
+                , FS.closeFile = \handle -> do
+                    chosen <- MVar.tryReadMVar selected
+                    when (chosen == Just handle) (MVar.putMVar closeEntered () >> MVar.takeMVar closeRelease)
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                }
+        hook index = when (index == 5) (MVar.takeMVar syncEntered >> fail "independent launch failure")
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    opener <- forkFinally (Runtime.createWithLaunchHook tracked walDir WAL.defaultConfig pid identity hook) (MVar.putMVar done)
+    await "worker finalizer after launch failure" (MVar.takeMVar closeEntered)
+    before <- FS.readEntireFile fs lockPath
+    killThread opener
+    contender <- try (Startup.open fs walDir WAL.defaultConfig (pure "contender")) :: IO (Either Startup.StartupError Startup.Summary)
+    after <- FS.readEntireFile fs lockPath
+    pending <- MVar.tryReadMVar done
+    check "cancellation during teardown retains lock and PID" (case contender of Left Startup.DatabaseInUse -> before == after && isNothing pending; _ -> False)
+    MVar.putMVar closeRelease ()
+    result <- await "cancelled opener after worker joined" (MVar.takeMVar done)
+    check "cancelled opener did not return a session" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 
 pendingSubmissionAtClose :: IO ()

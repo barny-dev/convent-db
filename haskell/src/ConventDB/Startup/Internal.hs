@@ -6,10 +6,12 @@ module ConventDB.Startup.Internal
     , open
     , withCreate
     , withOpen
+    , withCreateProtected
+    , withOpenProtected
     ) where
 
 import Control.Concurrent.STM qualified as STM
-import Control.Exception (Exception, catch, throwIO)
+import Control.Exception (Exception, catch, finally, throwIO)
 import Control.Monad (foldM, foldM_, unless, when)
 import ConventDB.Catalog (Root)
 import ConventDB.Catalog qualified as Catalog
@@ -54,13 +56,16 @@ atRoot name = FS.root FS.</> component name
 validate :: Either String a -> IO a
 validate = either (throwIO . StartupError) pure
 
-withOwnership :: FS f -> IO ByteString -> IO a -> IO a
-withOwnership fs pid action = FS.withFile fs (atRoot "db.lock") OpenOrCreate $ \lock -> do
-    FS.lockExclusive fs lock `catch` lockError
-    bytes <- pid
-    FS.setFileSize fs lock (Size 0)
-    FS.writeAt fs lock (Offset 0) bytes
-    action
+withOwnership :: FS f -> IO ByteString -> IO () -> IO a -> IO a
+withOwnership fs pid beforeRelease action = FS.withFile fs (atRoot "db.lock") OpenOrCreate $ \lock ->
+    ( do
+        FS.lockExclusive fs lock `catch` lockError
+        bytes <- pid
+        FS.setFileSize fs lock (Size 0)
+        FS.writeAt fs lock (Offset 0) bytes
+        action
+    )
+        `finally` beforeRelease
   where
     lockError e
         | FS.fsError e == LockUnavailable = throwIO DatabaseInUse
@@ -72,7 +77,10 @@ create :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> IO Sum
 create fs walDir config pid identitySource = withCreate fs walDir config pid identitySource (\summary _ -> pure summary)
 
 withCreate :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Summary -> Service.Service WAL.WAL -> IO a) -> IO a
-withCreate fs walDir config pid identitySource use = withOwnership fs pid $ do
+withCreate fs walDir config pid identitySource = withCreateProtected fs walDir config pid identitySource (pure ())
+
+withCreateProtected :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> IO () -> (Summary -> Service.Service WAL.WAL -> IO a) -> IO a
+withCreateProtected fs walDir config pid identitySource beforeRelease use = withOwnership fs pid beforeRelease $ do
     validateWalDirectory walDir
     names <- FS.listDirectory fs FS.root
     when (component "bootstrap.dat" `elem` names) $ do
@@ -93,7 +101,10 @@ open :: FS f -> Path -> WAL.Config -> IO ByteString -> IO Summary
 open fs walDir config pid = withOpen fs walDir config pid (\summary _ -> pure summary)
 
 withOpen :: FS f -> Path -> WAL.Config -> IO ByteString -> (Summary -> Service.Service WAL.WAL -> IO a) -> IO a
-withOpen fs walDir config pid use = withOwnership fs pid $ do
+withOpen fs walDir config pid = withOpenProtected fs walDir config pid (pure ())
+
+withOpenProtected :: FS f -> Path -> WAL.Config -> IO ByteString -> IO () -> (Summary -> Service.Service WAL.WAL -> IO a) -> IO a
+withOpenProtected fs walDir config pid beforeRelease use = withOwnership fs pid beforeRelease $ do
     validateWalDirectory walDir
     ident <- Metadata.readBootstrap fs
     (summary, service) <- recover fs walDir config ident
