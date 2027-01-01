@@ -897,9 +897,10 @@ firstExtensionFailure = do
     finalizerRelease <- MVar.newEmptyMVar
     never <- MVar.newEmptyMVar
     let failed = Service.Worker "first-failure" (MVar.takeMVar failGate >> fail "extension root cause")
-        held = Service.Worker "held-sibling" $
-            (MVar.putMVar workerReady () >> MVar.takeMVar never)
-                `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
+        held =
+            Service.Worker "held-sibling" $
+                (MVar.putMVar workerReady () >> MVar.takeMVar never)
+                    `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
         extension = Runtime.Extension [failed, held] (pure ()) (\_ -> pure ()) (pure ())
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
