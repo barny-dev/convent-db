@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-30T09:15:27+01:00`
+`2026-12-31T20:54:52+01:00`
 
 ConventDB is a simple, specification-driven database built as a personal exploration of database internals and agentic software development.
 
@@ -30,7 +30,7 @@ The human directs architecture, chooses trade-offs and approves specification de
 
 ## Implementation status
 
-The Haskell implementation is a buildable, testable collection of filesystem, metadata, WAL, catalog and storage components with integrated startup recovery. Create and open return recovery summaries after releasing the lock. There is no live database runtime, unified read/write API, external request handling, standalone server or CLI, or runtime supervision and scheduling integration yet. Components can be exercised programmatically or through their tests.
+The Haskell implementation provides filesystem, metadata, WAL, catalog and storage components, integrated startup recovery, and a supervised in-process session. The startup-only API returns a recovery summary after releasing ownership; the session API holds the lock until its workers stop and close completes. Ordinary database requests, scheduling, external request handling, a server and a CLI remain unimplemented. Components and the session lifecycle can be exercised programmatically or through their tests.
 
 User storage types currently include:
 
@@ -41,4 +41,4 @@ User storage types currently include:
 
 - Start with the [design reading order](docs/README.md) for the specifications.
 - [Build and test the Haskell implementation](haskell/README.md), including a cross-component startup recovery tour.
-- Follow [Startup.recover](haskell/src/ConventDB/Startup.hs) through [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs) and its whole-span barrier for a common protocol example.
+- Follow [Startup.recover](haskell/src/ConventDB/Startup/Internal.hs) through [WAL recovery](haskell/src/ConventDB/WAL/Recovery.hs) and its whole-span barrier for a common protocol example.

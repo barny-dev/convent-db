@@ -18,11 +18,17 @@ module ConventDB.WAL
     , awaitCapacity
     , status
     , awaitDurable
+    , readDurable
     , reportReadDurable
     , withRange
     , acquireRange
     , release
     , readPersisted
+    , freezeAdmissions
+    , awaitReclaimed
+    , requestPersist
+    , awaitFailure
+    , failExecution
     , requestStop
     , awaitStopped
     ) where
@@ -52,6 +58,7 @@ import ConventDB.WSID (WSID)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
+import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Numeric.Natural (Natural)
 
@@ -166,17 +173,25 @@ supervise wal worker = Worker (Service.workerName worker) $ do
     case outcome of
         Right () -> pure ()
         Left e -> do
-            STM.atomically $ do
-                current <- STM.readTVar (failure wal)
-                case current of
-                    Nothing -> STM.writeTVar (failure wal) (Just e)
-                    Just _ -> pure ()
-                Queue.stop (staging wal) (show (e :: SomeException))
-                STM.writeTVar (stopping wal) True
+            STM.atomically (failExecution wal e)
             Exception.throwIO e
 
 checkFailure :: WAL -> STM ()
 checkFailure wal = STM.readTVar (failure wal) >>= (`for_` STM.throwSTM)
+
+awaitFailure :: WAL -> STM SomeException
+awaitFailure wal = STM.readTVar (failure wal) >>= maybe STM.retry pure
+
+-- | Latch the first terminal cause and wake WAL waiters before teardown.
+failExecution :: WAL -> SomeException -> STM ()
+failExecution wal err = do
+    current <- STM.readTVar (failure wal)
+    let cause = fromMaybe err current
+    case current of
+        Nothing -> STM.writeTVar (failure wal) (Just cause)
+        Just _ -> pure ()
+    Queue.stop (staging wal) (show cause)
+    STM.writeTVar (stopping wal) True
 
 submit :: WAL -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO Queue.SubmitResult
 submit wal suid build hook = Queue.submit (staging wal) suid build (\wsid -> checkFailure wal >> hook wsid)
@@ -197,6 +212,9 @@ status wal wsid = do
 
 awaitDurable :: WAL -> WSID -> STM ()
 awaitDurable wal = Completion.awaitDurable (ordering wal)
+
+readDurable :: WAL -> STM WSID
+readDurable wal = checkFailure wal >> Completion.readDurable (ordering wal)
 
 reportReadDurable :: WAL -> Word64 -> WSID -> STM ()
 reportReadDurable wal suid upper = do
@@ -229,12 +247,7 @@ acquireRange wal suid lower upper = Exception.mask $ \restore -> do
                 case Exception.fromException e :: Maybe Exception.SomeAsyncException of
                     Just _ -> pure ()
                     Nothing -> do
-                        current <- STM.readTVar (failure wal)
-                        case current of
-                            Nothing -> STM.writeTVar (failure wal) (Just e)
-                            Just _ -> pure ()
-                        Queue.stop (staging wal) (show (e :: SomeException))
-                        STM.writeTVar (stopping wal) True
+                        failExecution wal e
             Exception.throwIO e
   where
     readSource (Queue.MemorySource entry) = pure entry
@@ -259,6 +272,26 @@ release = Queue.release
 
 readPersisted :: WAL -> STM WSID
 readPersisted wal = checkFailure wal >> Metadata.readPersisted (metadata wal)
+
+{- | Atomically bar later admissions, capture the final assigned WSID and wake
+the dispatcher so that a partially filled batch does not wait for its timer.
+-}
+freezeAdmissions :: WAL -> STM WSID
+freezeAdmissions wal = do
+    checkFailure wal
+    Queue.closeAdmissions (staging wal)
+    target <- Queue.readAdmission (staging wal)
+    Dispatch.requestDrain (dispatch wal)
+    pure target
+
+awaitReclaimed :: WAL -> WSID -> STM ()
+awaitReclaimed wal target = do
+    checkFailure wal
+    current <- Queue.readReclaimed (staging wal)
+    STM.check (current >= target)
+
+requestPersist :: WAL -> STM ()
+requestPersist wal = checkFailure wal >> Metadata.requestPersist (metadata wal)
 
 requestStop :: WAL -> STM ()
 requestStop wal = do

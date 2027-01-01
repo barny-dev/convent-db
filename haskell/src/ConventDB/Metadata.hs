@@ -46,7 +46,7 @@ import ConventDB.Metadata.Codec qualified as Codec
 import ConventDB.Metadata.Runtime
     ( Config (Config, compactionThreshold, intervalMicros)
     , Hooks (Hooks, onPersisted, readReclaimed)
-    , Metadata (Metadata, readPersisted)
+    , Metadata (Metadata, readPersisted, requestPersist)
     , defaultConfig
     , newMetadata
     )

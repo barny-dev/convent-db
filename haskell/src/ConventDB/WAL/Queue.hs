@@ -5,6 +5,7 @@ module ConventDB.WAL.Queue
     , SubmitResult (..)
     , new
     , submit
+    , submitWithCandidateHook
     , replenish
     , replenishIfNeeded
     , needsReserve
@@ -154,7 +155,12 @@ readAdmission = STM.readTVar . admission
 The builder must be pure; the hook must be small and must not retry.
 -}
 submit :: Queue -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO SubmitResult
-submit q suid build hook = Exception.mask_ loop
+submit q suid build hook = submitWithCandidateHook q suid build hook (pure ())
+
+-- Private deterministic seam for the candidate/commit boundary. The normal
+-- submit path supplies a no-op; builders remain pure and hooks remain in STM.
+submitWithCandidateHook :: Queue -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO () -> IO SubmitResult
+submitWithCandidateHook q suid build hook afterCandidate = Exception.mask_ loop
   where
     loop = do
         choice <- STM.atomically $ do
@@ -180,6 +186,7 @@ submit q suid build hook = Exception.mask_ loop
                     Left _ -> pure InvalidContent
                     Right frame -> do
                         _ <- Exception.evaluate (ByteString.length frame)
+                        afterCandidate
                         committed <- STM.atomically $ do
                             failed <- STM.readTVar (failure q)
                             closed <- STM.readTVar (admissionsClosed q)
