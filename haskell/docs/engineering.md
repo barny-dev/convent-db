@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2026-12-31T21:15:30+01:00`
+`2027-01-01T07:55:34+01:00`
 
 These notes describe shared Haskell component contracts and the current in-process session. Ordinary request scheduling and live storage operations remain integration work.
 
@@ -77,8 +77,11 @@ after the frontier has advanced. The lock file is retained. Ordinary database op
 
 `Runtime.create` and `Runtime.open` retain the lock and the exact WAL service
 created by recovery, then start and supervise its workers before returning an
-opaque session. Prefer `withCreate` or `withOpen` for scoped use. `readSummary`
-returns the startup snapshot and is rejected once closing starts or failure is
+opaque session. Prefer `withCreate` or `withOpen` for scoped use. Callers using
+the raw `create` or `open` functions must mask asynchronous exceptions during
+acquisition and install a `close` handler before restoring interruptibility;
+otherwise cancellation at the return boundary can leave the owner running without
+a reachable session. `readSummary` returns the startup snapshot and is rejected once closing starts or failure is
 observed. Ordinary requests are not yet exposed.
 
 One atomic close transition freezes admission and captures the last assigned
@@ -93,7 +96,11 @@ the lock finalizer. Failed execution also waits for protected users to finish;
 internal blocking paths must observe terminal failure so they can release their
 uses. Internal extension hooks allow future services to freeze, drain and stop
 under the same owner. They must register durable work and report only real
-synchronized progress.
+synchronized progress. Internal `withUse` callers must keep WAL access within
+the protected scope and make blocking work observe terminal failure. A successful
+`handoff` remains owned through installation; its caller must register any
+remaining durable obligation. An abandoned post-submission installation is
+terminal, not an ordinary rejection.
 
 ## Simulator boundaries and deferred validation
 
