@@ -255,6 +255,7 @@ tests = do
     failedLockCloseAfterFailure
     partialLaunch
     launchFailureCancellation
+    launchFailureDoubleCancellation
     scopedAcquisitionCancellation
     pendingSubmissionAtClose
     linuxProcesses
@@ -919,6 +920,7 @@ retrievalFailure = do
     check "retrieval fault reached caller" (wasHit && case caller of Left _ -> True; _ -> False)
     await "retrieval sibling finalizer" (MVar.takeMVar siblingEntered)
     observed <- try (STM.atomically (Runtime.readSummary session)) :: IO (Either SomeException Startup.Summary)
+    guardedResult <- try (STM.atomically (Runtime.guarded session STM.retry)) :: IO (Either SomeException ())
     contention <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
     check "retrieval failure retains ownership during finalizer" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
     _ <- forkFinally (Runtime.close session) (MVar.putMVar closeOne)
@@ -929,7 +931,7 @@ retrievalFailure = do
     let isRetrievalFailure outcome = case outcome of
             Left err -> "injected WAL retrieval failure" `isInfixOf` show err
             Right _ -> False
-    check "retrieval failure remains the terminal cause" (isRetrievalFailure observed && isRetrievalFailure result && isRetrievalFailure resultTwo)
+    check "retrieval failure remains the terminal cause" (isRetrievalFailure observed && isRetrievalFailure guardedResult && isRetrievalFailure result && isRetrievalFailure resultTwo)
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "retrieval failure preserves durable WAL" (Startup.persisted recovered == WSID 1)
 
@@ -1206,6 +1208,50 @@ launchFailureCancellation = do
     MVar.putMVar closeRelease ()
     result <- await "cancelled opener after worker joined" (MVar.takeMVar done)
     check "cancelled opener did not return a session" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
+-- Repeated cancellation of the opener cannot interrupt the owner's cleanup.
+launchFailureDoubleCancellation :: IO ()
+launchFailureDoubleCancellation = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    ready <- MVar.newEmptyMVar
+    finalizer <- MVar.newEmptyMVar
+    release <- MVar.newEmptyMVar
+    never <- MVar.newEmptyMVar
+    unlocked <- MVar.newEmptyMVar
+    done <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        lockPath = FS.root FS.</> file "db.lock"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                    when (lookup handle current == Just lockPath) (MVar.putMVar unlocked ())
+                }
+        worker = Runtime.ExtensionWorker "gated-finalizer" (\_ -> (MVar.putMVar ready () >> MVar.takeMVar never) `Exception.finally` (MVar.putMVar finalizer () >> MVar.takeMVar release)) (pure ())
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
+        hook index = when (index == 7) (MVar.takeMVar ready >> fail "launch failed")
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    opener <- forkFinally (Runtime.createWithFactoryAndLaunchHook tracked walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension]) hook) (MVar.putMVar done)
+    await "extension finalizer entered" (MVar.takeMVar finalizer)
+    killThread opener
+    contender <- try (Startup.open fs walDir WAL.defaultConfig (pure "contender")) :: IO (Either Startup.StartupError Startup.Summary)
+    check "first cancellation keeps lock" (case contender of Left Startup.DatabaseInUse -> True; _ -> False)
+    killThread opener
+    _ <- await "twice-cancelled opener" (MVar.takeMVar done)
+    stillLocked <- try (Startup.open fs walDir WAL.defaultConfig (pure "contender")) :: IO (Either Startup.StartupError Startup.Summary)
+    check "second cancellation keeps lock" (case stillLocked of Left Startup.DatabaseInUse -> True; _ -> False)
+    MVar.putMVar release ()
+    await "owner releases lock after finalizer" (MVar.takeMVar unlocked)
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 

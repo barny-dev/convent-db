@@ -16,6 +16,7 @@ module ConventDB.Runtime.Internal
     , openWith
     , guarded
     , createWithLaunchHook
+    , createWithFactoryAndLaunchHook
     , failExecution
     ) where
 
@@ -87,6 +88,10 @@ createWith fs directory config pid identity = startWith (Startup.withCreateProte
 createWithLaunchHook :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> (Int -> IO ()) -> IO Session
 createWithLaunchHook fs directory config pid identity =
     startWithHook (Startup.withCreateProtected fs directory config pid identity) (\_ _ -> pure [])
+
+createWithFactoryAndLaunchHook :: FS f -> Path -> WAL.Config -> IO ByteString -> IO ByteString -> ExtensionFactory -> (Int -> IO ()) -> IO Session
+createWithFactoryAndLaunchHook fs directory config pid identity =
+    startWithHook (Startup.withCreateProtected fs directory config pid identity)
 
 openWith :: FS f -> Path -> WAL.Config -> IO ByteString -> ExtensionFactory -> IO Session
 openWith fs directory config pid = startWith (Startup.withOpenProtected fs directory config pid)
