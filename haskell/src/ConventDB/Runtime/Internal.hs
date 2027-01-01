@@ -44,6 +44,7 @@ data Session = Session
     , sessionWAL :: !WAL
     , closeTarget :: !(TVar (Maybe WSID))
     , users :: !(TVar Int)
+    , cleanupErrors :: !(TVar [SomeException])
     , finished :: !(STM.TMVar (Either SomeException ()))
     , extensions :: ![Extension]
     }
@@ -69,7 +70,7 @@ data Running = Running !ThreadId !(STM.TMVar (Either SomeException ()))
 data WorkerFailure = WorkerFailure String SomeException deriving (Show)
 instance Exception.Exception WorkerFailure
 
-data CleanupFailure = CleanupFailure SomeException SomeException deriving (Show)
+data CleanupFailure = CleanupFailure SomeException [SomeException] deriving (Show)
 instance Exception.Exception CleanupFailure
 
 data PrimaryFailure = PrimaryFailure SomeException deriving (Show)
@@ -158,11 +159,12 @@ runOwned :: IO () -> STM.TMVar (Either SomeException Session) -> STM.TMVar (Eith
 runOwned seal ready done makeExtensions afterLaunch summary service = Exception.mask $ \restore -> do
     target <- STM.newTVarIO Nothing
     active <- STM.newTVarIO 0
+    secondary <- STM.newTVarIO []
     stopping <- STM.newTVarIO False
     started <- IORef.newIORef []
     let wal = Service.handle service
     extra <- restore (makeExtensions summary wal)
-    let session = Session summary wal target active done extra
+    let session = Session summary wal target active secondary done extra
         cancelStarted = do
             workers <- IORef.readIORef started
             senders <-
@@ -183,7 +185,13 @@ runOwned seal ready done makeExtensions afterLaunch summary service = Exception.
                 STM.atomically $ do
                     expected <- maybe (STM.readTVar stopping) STM.readTVar observedStop
                     case result of
-                        Left err -> WAL.failExecution wal (Exception.toException (WorkerFailure (Service.workerName worker) err))
+                        Left err -> do
+                            previous <- (Just <$> WAL.awaitFailure wal) `STM.orElse` pure Nothing
+                            let detail = Exception.toException (WorkerFailure (Service.workerName worker) err)
+                            case (previous, Exception.fromException err :: Maybe Exception.SomeAsyncException) of
+                                (Just _, Nothing) -> STM.modifyTVar' secondary (detail :)
+                                _ -> pure ()
+                            WAL.failExecution wal detail
                         Right () -> unless expected $ WAL.failExecution wal (Exception.toException (userError ("worker exited: " ++ Service.workerName worker)))
                     STM.putTMVar joined result
             IORef.modifyIORef' started (Running tid joined :)
@@ -271,11 +279,16 @@ close session = do
     case outcome of
         Right () -> pure ()
         Left err -> do
-            first <- STM.atomically ((Just <$> WAL.awaitFailure (sessionWAL session)) `STM.orElse` pure Nothing)
+            (first, later) <- STM.atomically $ do
+                cause <- (Just <$> WAL.awaitFailure (sessionWAL session)) `STM.orElse` pure Nothing
+                errors <- STM.readTVar (cleanupErrors session)
+                pure (cause, reverse errors)
             case first of
-                Just cause -> case Exception.fromException err :: Maybe PrimaryFailure of
-                    Just _ -> Exception.throwIO cause
-                    Nothing -> Exception.throwIO (CleanupFailure cause err)
+                Just cause -> do
+                    let errors = case Exception.fromException err :: Maybe PrimaryFailure of
+                            Just _ -> later
+                            Nothing -> later ++ [err]
+                    if null errors then Exception.throwIO cause else Exception.throwIO (CleanupFailure cause errors)
                 Nothing -> Exception.throwIO err
   where
     ignoreTerminal :: SomeException -> STM ()

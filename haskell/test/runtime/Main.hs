@@ -923,6 +923,8 @@ retrievalFailure = do
     guardedResult <- try (STM.atomically (Runtime.guarded session STM.retry)) :: IO (Either SomeException ())
     contention <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
     check "retrieval failure retains ownership during finalizer" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
+    scanBefore <- Metadata.inspectReclamation fs
+    check "retrieval failure does not publish reclamation" (Metadata.scanCovered scanBefore == WSID 0)
     _ <- forkFinally (Runtime.close session) (MVar.putMVar closeOne)
     _ <- forkFinally (Runtime.close session) (MVar.putMVar closeTwo)
     MVar.putMVar siblingRelease ()
@@ -1041,7 +1043,7 @@ firstExtensionFailure = do
                 "held-sibling"
                 ( \_ ->
                     (MVar.putMVar workerReady () >> MVar.takeMVar never)
-                        `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
+                        `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease >> fail "sibling finalizer failure")
                 )
                 (pure ())
         extension = Runtime.Extension [failed, held] (pure ()) (\_ -> pure ()) (pure ())
@@ -1066,7 +1068,7 @@ firstExtensionFailure = do
     result <- await "first failure close" (MVar.takeMVar closer)
     check "close preserves first failure" $
         case result of
-            Left err -> "extension root cause" `isInfixOf` show err
+            Left err -> "extension root cause" `isInfixOf` show err && "sibling finalizer failure" `isInfixOf` show err
             Right _ -> False
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
