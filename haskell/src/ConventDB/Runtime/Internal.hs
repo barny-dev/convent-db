@@ -72,6 +72,9 @@ instance Exception.Exception WorkerFailure
 data CleanupFailure = CleanupFailure SomeException SomeException deriving (Show)
 instance Exception.Exception CleanupFailure
 
+data PrimaryFailure = PrimaryFailure SomeException deriving (Show)
+instance Exception.Exception PrimaryFailure
+
 data AbortState = AbortOpen | AbortPending | AbortSealed
 
 type OwnedStartup = IO () -> (Summary -> Service WAL -> IO ()) -> IO ()
@@ -229,7 +232,7 @@ runOwned seal ready done makeExtensions afterLaunch summary service = Exception.
             seal
             STM.atomically (WAL.failExecution wal err)
             cancelStarted
-            Exception.throwIO (err :: SomeException)
+            Exception.throwIO (PrimaryFailure err)
 
 checkTerminal :: Session -> STM ()
 checkTerminal session = do
@@ -270,8 +273,10 @@ close session = do
         Left err -> do
             first <- STM.atomically ((Just <$> WAL.awaitFailure (sessionWAL session)) `STM.orElse` pure Nothing)
             case first of
-                Just cause | show cause /= show err -> Exception.throwIO (CleanupFailure cause err)
-                _ -> Exception.throwIO err
+                Just cause -> case Exception.fromException err :: Maybe PrimaryFailure of
+                    Just _ -> Exception.throwIO cause
+                    Nothing -> Exception.throwIO (CleanupFailure cause err)
+                Nothing -> Exception.throwIO err
   where
     ignoreTerminal :: SomeException -> STM ()
     ignoreTerminal = WAL.failExecution (sessionWAL session)
