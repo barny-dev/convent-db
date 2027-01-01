@@ -17,7 +17,6 @@ import ConventDB.FS.Linux qualified as Linux
 import ConventDB.FS.Simulated qualified as Simulated
 import ConventDB.Metadata qualified as Metadata
 import ConventDB.Runtime.Internal qualified as Runtime
-import ConventDB.Service qualified as Service
 import ConventDB.Startup qualified as Startup
 import ConventDB.Storage.Content qualified as Content
 import ConventDB.WAL qualified as WAL
@@ -247,9 +246,11 @@ tests = do
     lateDescriptorFailure
     workerFailure
     unexpectedWorkerReturn
+    workerReturnDuringStop
     retrievalFailure
     extensionDrain
     heldUserOnFailure
+    dependentWorkerFinalizers
     firstExtensionFailure
     failedLockCloseAfterFailure
     partialLaunch
@@ -811,7 +812,7 @@ unexpectedWorkerReturn :: IO ()
 unexpectedWorkerReturn = do
     (fs, _) <- Simulated.newSimulatedFS
     release <- MVar.newEmptyMVar
-    let worker = Service.Worker "early-return" (MVar.takeMVar release)
+    let worker = Runtime.ExtensionWorker "early-return" (\_ -> MVar.takeMVar release) (pure ())
         extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
@@ -826,12 +827,45 @@ unexpectedWorkerReturn = do
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 
+-- An earlier return is still a failure if shutdown is committed while the
+-- supervisor is delayed before publishing that worker's result.
+workerReturnDuringStop :: IO ()
+workerReturnDuringStop = do
+    (fs, _) <- Simulated.newSimulatedFS
+    release <- MVar.newEmptyMVar
+    returned <- MVar.newEmptyMVar
+    publish <- MVar.newEmptyMVar
+    done <- MVar.newEmptyMVar
+    stopped <- STM.newTVarIO False
+    let worker = Runtime.ExtensionWorker "early-race" (\_ -> MVar.takeMVar release) (MVar.putMVar returned () >> MVar.takeMVar publish)
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (STM.writeTVar stopped True)
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    MVar.putMVar release ()
+    await "worker returned before stop" (MVar.takeMVar returned)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar done)
+    await "stop committed after worker returned" (STM.atomically (STM.readTVar stopped >>= STM.check))
+    MVar.putMVar publish ()
+    result <- await "worker return race close" (MVar.takeMVar done)
+    check "premature return stays terminal after stop" $ case result of
+        Left err -> "worker exited: early-race" `isInfixOf` show err
+        Right _ -> False
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
 -- A retrieval failure must terminate the execution even when no close request
 -- initiated the failure, and it must release the failed retrieval's lease.
 retrievalFailure :: IO ()
 retrievalFailure = do
     (fs, _) <- Simulated.newSimulatedFS
     handles <- MVar.newMVar []
+    siblingReady <- MVar.newEmptyMVar
+    siblingEntered <- MVar.newEmptyMVar
+    siblingRelease <- MVar.newEmptyMVar
+    never <- MVar.newEmptyMVar
+    closeOne <- MVar.newEmptyMVar
+    closeTwo <- MVar.newEmptyMVar
     armed <- STM.newTVarIO False
     hit <- STM.newTVarIO False
     let tracked =
@@ -854,7 +888,10 @@ retrievalFailure = do
                 }
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
-    session <- Runtime.create tracked walDir WAL.defaultConfig pid identity
+    let worker = Runtime.ExtensionWorker "retrieval-sibling" (\_ -> (MVar.putMVar siblingReady () >> MVar.takeMVar never) `Exception.finally` (MVar.putMVar siblingEntered () >> MVar.takeMVar siblingRelease)) (pure ())
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
+    session <- Runtime.createWith tracked walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    await "retrieval sibling ready" (MVar.takeMVar siblingReady)
     callerDone <- MVar.newEmptyMVar
     installed <- MVar.newEmptyMVar
     _ <-
@@ -880,12 +917,19 @@ retrievalFailure = do
     caller <- await "failed retrieval" (MVar.takeMVar callerDone)
     wasHit <- STM.readTVarIO hit
     check "retrieval fault reached caller" (wasHit && case caller of Left _ -> True; _ -> False)
+    await "retrieval sibling finalizer" (MVar.takeMVar siblingEntered)
     observed <- try (STM.atomically (Runtime.readSummary session)) :: IO (Either SomeException Startup.Summary)
-    result <- await "retrieval failure cleanup" (try (Runtime.close session) :: IO (Either SomeException ()))
+    contention <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "retrieval failure retains ownership during finalizer" (case contention of Left Startup.DatabaseInUse -> True; _ -> False)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeOne)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeTwo)
+    MVar.putMVar siblingRelease ()
+    result <- await "retrieval first close" (MVar.takeMVar closeOne)
+    resultTwo <- await "retrieval second close" (MVar.takeMVar closeTwo)
     let isRetrievalFailure outcome = case outcome of
             Left err -> "injected WAL retrieval failure" `isInfixOf` show err
             Right _ -> False
-    check "retrieval failure remains the terminal cause" (isRetrievalFailure observed && isRetrievalFailure result)
+    check "retrieval failure remains the terminal cause" (isRetrievalFailure observed && isRetrievalFailure result && isRetrievalFailure resultTwo)
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "retrieval failure preserves durable WAL" (Startup.persisted recovered == WSID 1)
 
@@ -897,7 +941,7 @@ extensionDrain = do
     stopped <- STM.newTVarIO False
     joinEntered <- MVar.newEmptyMVar
     joinRelease <- MVar.newEmptyMVar
-    let worker = Service.Worker "fixture-extension" (STM.atomically (STM.readTVar stopped >>= STM.check) >> MVar.putMVar joinEntered () >> MVar.takeMVar joinRelease)
+    let worker = Runtime.ExtensionWorker "fixture-extension" (\ack -> STM.atomically ((STM.readTVar stopped >>= STM.check) >> ack) >> MVar.putMVar joinEntered () >> MVar.takeMVar joinRelease) (pure ())
         extension = Runtime.Extension [worker] (STM.writeTVar frozen True) (\_ -> STM.readTVar drained >>= STM.check) (STM.writeTVar stopped True)
         factory _ _ = pure [extension]
         pid = pure "123"
@@ -930,7 +974,7 @@ heldUserOnFailure = do
     userEntered <- MVar.newEmptyMVar
     userRelease <- MVar.newEmptyMVar
     userDone <- MVar.newEmptyMVar
-    let worker = Service.Worker "failing-extension" (MVar.takeMVar failWorker >> fail "extension failed")
+    let worker = Runtime.ExtensionWorker "failing-extension" (\_ -> MVar.takeMVar failWorker >> fail "extension failed") (pure ())
         extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
@@ -952,6 +996,33 @@ heldUserOnFailure = do
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 
+-- Cancellation must reach all siblings even if one finalizer needs another.
+dependentWorkerFinalizers :: IO ()
+dependentWorkerFinalizers = do
+    (fs, _) <- Simulated.newSimulatedFS
+    trigger <- MVar.newEmptyMVar
+    dependentReady <- MVar.newEmptyMVar
+    waitingReady <- MVar.newEmptyMVar
+    dependentDone <- MVar.newEmptyMVar
+    waitingEntered <- MVar.newEmptyMVar
+    never <- MVar.newEmptyMVar
+    let dependent = Runtime.ExtensionWorker "dependent" (\_ -> (MVar.putMVar dependentReady () >> MVar.takeMVar never) `Exception.finally` MVar.putMVar dependentDone ()) (pure ())
+        waiting = Runtime.ExtensionWorker "waiting" (\_ -> (MVar.putMVar waitingReady () >> MVar.takeMVar never) `Exception.finally` (MVar.putMVar waitingEntered () >> MVar.readMVar dependentDone)) (pure ())
+        failing = Runtime.ExtensionWorker "failing" (\_ -> MVar.takeMVar trigger >> fail "trigger teardown") (pure ())
+        extension = Runtime.Extension [dependent, waiting, failing] (pure ()) (\_ -> pure ()) (pure ())
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    await "dependent worker ready" (MVar.takeMVar dependentReady)
+    await "waiting worker ready" (MVar.takeMVar waitingReady)
+    MVar.putMVar trigger ()
+    await "dependent finalizer" (MVar.readMVar dependentDone)
+    await "waiting finalizer" (MVar.takeMVar waitingEntered)
+    result <- await "dependent worker teardown" (try (Runtime.close session) :: IO (Either SomeException ()))
+    check "dependent failure surfaced" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
 -- An extension failure remains the terminal cause while a sibling is being
 -- cancelled and held in its finalizer.
 firstExtensionFailure :: IO ()
@@ -962,11 +1033,15 @@ firstExtensionFailure = do
     finalizerEntered <- MVar.newEmptyMVar
     finalizerRelease <- MVar.newEmptyMVar
     never <- MVar.newEmptyMVar
-    let failed = Service.Worker "first-failure" (MVar.takeMVar failGate >> fail "extension root cause")
+    let failed = Runtime.ExtensionWorker "first-failure" (\_ -> MVar.takeMVar failGate >> fail "extension root cause") (pure ())
         held =
-            Service.Worker "held-sibling" $
-                (MVar.putMVar workerReady () >> MVar.takeMVar never)
-                    `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
+            Runtime.ExtensionWorker
+                "held-sibling"
+                ( \_ ->
+                    (MVar.putMVar workerReady () >> MVar.takeMVar never)
+                        `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
+                )
+                (pure ())
         extension = Runtime.Extension [failed, held] (pure ()) (\_ -> pure ()) (pure ())
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])
@@ -1021,7 +1096,7 @@ failedLockCloseAfterFailure = do
                         MVar.takeMVar releaseFailure
                         fail "lock close injected after release"
                 }
-        worker = Service.Worker "root-fault" (MVar.takeMVar failGate >> fail "first extension fault")
+        worker = Runtime.ExtensionWorker "root-fault" (\_ -> MVar.takeMVar failGate >> fail "first extension fault") (pure ())
         extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
         pid = pure "123"
         identity = pure (ByteString.pack [0 .. 15])

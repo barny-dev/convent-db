@@ -11,6 +11,7 @@ module ConventDB.Runtime.Internal
     , handoff
     , awaitClosing
     , Extension (..)
+    , ExtensionWorker (..)
     , createWith
     , openWith
     , guarded
@@ -48,8 +49,13 @@ data Session = Session
 
 -- Factories build handles and unstarted workers only. Hooks must not perform
 -- IO; freeze and stop must commit without retrying.
+-- A normal extension exit is valid only after the worker itself acknowledges
+-- the committed stop. Do not pass the acknowledgement to another thread.
+-- The final IO action is a private supervision test seam.
+data ExtensionWorker = ExtensionWorker String (STM () -> IO ()) (IO ())
+
 data Extension = Extension
-    { extensionWorkers :: [Service.Worker]
+    { extensionWorkers :: [ExtensionWorker]
     , extensionFreeze :: STM ()
     , extensionDrain :: WSID -> STM ()
     , extensionStop :: STM ()
@@ -151,15 +157,23 @@ runOwned seal ready done makeExtensions afterLaunch summary service = Exception.
     let session = Session summary wal target active done extra
         cancelStarted = do
             workers <- IORef.readIORef started
-            forM_ workers $ \(Running tid _) -> killThread tid
+            senders <-
+                mapM
+                    ( \(Running tid _) -> do
+                        sent <- STM.newEmptyTMVarIO
+                        _ <- forkIOWithUnmask $ \_ -> killThread tid `Exception.finally` STM.atomically (STM.putTMVar sent ())
+                        pure sent
+                    )
+                    workers
+            forM_ senders $ \sent -> STM.atomically (STM.readTMVar sent)
             forM_ workers $ \(Running _ joined) -> void (STM.atomically (STM.readTMVar joined))
             STM.atomically (STM.readTVar active >>= STM.check . (== 0))
-        launch worker = do
+        launch (worker, observedStop, afterReturn) = do
             joined <- STM.newEmptyTMVarIO
             tid <- forkIOWithUnmask $ \unmask -> do
-                result <- Exception.try (unmask (Service.runWorker worker))
+                result <- Exception.try (unmask (Service.runWorker worker >> afterReturn))
                 STM.atomically $ do
-                    expected <- STM.readTVar stopping
+                    expected <- maybe (STM.readTVar stopping) STM.readTVar observedStop
                     case result of
                         Left err -> WAL.failExecution wal (Exception.toException (WorkerFailure (Service.workerName worker) err))
                         Right () -> unless expected $ WAL.failExecution wal (Exception.toException (userError ("worker exited: " ++ Service.workerName worker)))
@@ -189,7 +203,19 @@ runOwned seal ready done makeExtensions afterLaunch summary service = Exception.
                 either Exception.throwIO pure result
             STM.atomically (checkTerminal session)
     ( do
-            forM_ (zip [1 ..] (Service.workers service ++ concatMap extensionWorkers extra)) $ \(index, worker) -> do
+            extensionActions <-
+                mapM
+                    ( \(ExtensionWorker name action afterReturn) -> do
+                        observed <- STM.newTVarIO False
+                        let acknowledge = do
+                                STM.readTVar stopping >>= STM.check
+                                STM.writeTVar observed True
+                            worker = Service.Worker name (action acknowledge)
+                        pure (worker, Just observed, afterReturn)
+                    )
+                    (concatMap extensionWorkers extra)
+            let walActions = map (\worker -> (worker, Nothing, pure ())) (Service.workers service)
+            forM_ (zip [1 ..] (walActions ++ extensionActions)) $ \(index, worker) -> do
                 launch worker
                 restore (afterLaunch index)
             restore execute

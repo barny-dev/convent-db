@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2027-01-01T08:13:29+01:00`
+`2027-01-01T13:55:35+01:00`
 
 These notes describe shared Haskell component contracts and the current in-process session. Ordinary request scheduling and live storage operations remain integration work.
 
@@ -96,7 +96,9 @@ waiters; if the lock finalizer also fails, close reports both failures. The fina
 close outcome is published after the lock finalizer. Failed execution also waits for protected users to finish;
 internal blocking paths must observe terminal failure so they can release their
 uses. Internal extension hooks allow future services to freeze, drain and stop
-under the same owner. They must register durable work and report only real
+under the same owner. Extension workers must acknowledge the committed stop
+in their own execution before returning normally; an unacknowledged return is a
+terminal failure. They must register durable work and report only real
 synchronized progress. Internal `withUse` callers must keep WAL access within
 the protected scope and make blocking work observe terminal failure. A successful
 `handoff` remains owned through installation; its caller must register any
