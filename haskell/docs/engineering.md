@@ -2,7 +2,7 @@
 
 ## Last update
 
-`2027-01-01T07:55:34+01:00`
+`2027-01-01T08:13:29+01:00`
 
 These notes describe shared Haskell component contracts and the current in-process session. Ordinary request scheduling and live storage operations remain integration work.
 
@@ -91,8 +91,9 @@ reports to advance reclamation through that target. It requests a metadata cycle
 and waits for the synchronized, published P before stopping and joining the
 workers. Physical disposal can lag. Concurrent closers share the final outcome;
 a cancelled waiter does not cancel the owner. Worker or required persistence
-failure terminates the execution, and the final close outcome is published after
-the lock finalizer. Failed execution also waits for protected users to finish;
+failure terminates the execution. The first terminal cause is shared with WAL
+waiters; if the lock finalizer also fails, close reports both failures. The final
+close outcome is published after the lock finalizer. Failed execution also waits for protected users to finish;
 internal blocking paths must observe terminal failure so they can release their
 uses. Internal extension hooks allow future services to freeze, drain and stop
 under the same owner. They must register durable work and report only real

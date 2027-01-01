@@ -243,6 +243,7 @@ tests = do
     requiredFailures
     compactionFailure
     capturedFrontierRace
+    outOfOrderUnitCoverage
     lateDescriptorFailure
     workerFailure
     unexpectedWorkerReturn
@@ -250,8 +251,10 @@ tests = do
     extensionDrain
     heldUserOnFailure
     firstExtensionFailure
+    failedLockCloseAfterFailure
     partialLaunch
     launchFailureCancellation
+    scopedAcquisitionCancellation
     pendingSubmissionAtClose
     linuxProcesses
     putStrLn "runtime tests passed"
@@ -661,6 +664,68 @@ writeFixtureCreate fs session summary wal suid root = do
     STM.atomically (WAL.reportReadDurable wal suid wsid)
     pure next
 
+-- Later unit coverage cannot advance the contiguous prefix over an earlier
+-- unit whose backing state has not yet been synchronized.
+outOfOrderUnitCoverage :: IO ()
+outOfOrderUnitCoverage = do
+    (fs, _) <- Simulated.newSimulatedFS
+    laterReported <- MVar.newEmptyMVar
+    releaseEarlier <- MVar.newEmptyMVar
+    fixtureDone <- MVar.newEmptyMVar
+    closeDone <- MVar.newEmptyMVar
+    let config = WAL.defaultConfig {WAL.metadataConfig = Metadata.defaultConfig {Metadata.intervalMicros = 60000000}}
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.create fs walDir config pid identity
+    let failSession :: SomeException -> IO ()
+        failSession err = STM.atomically (Runtime.failExecution session err) >> throwIO err
+        fixture = Runtime.withUse session $ \summary wal -> do
+            let admit suid root = do
+                    plan <- right (Catalog.prepareCreate suid 1 1 "coverage" root)
+                    assigned <- MVar.newEmptyMVar
+                    let build wsid = case Catalog.materialize wsid plan of
+                            Right (bytes, _, _) -> bytes
+                            Left err -> error err
+                    submitted <- Runtime.handoff session suid build (const (pure ())) (MVar.putMVar assigned)
+                    wsid <- MVar.takeMVar assigned
+                    check "coverage fixture submitted" (submitted == WAL.Submitted wsid)
+                    (_, next, content) <- right (Catalog.materialize wsid plan)
+                    descriptor <- maybe (fail "coverage descriptor missing") pure (Catalog.retainedLookup suid next)
+                    bound <- right (Cell.binding (Startup.databaseIdentity summary) descriptor)
+                    pure (wsid, next, content, bound)
+            (firstWSID, root1, firstContent, firstCell) <- admit 1 (Startup.catalog summary)
+            (secondWSID, _, secondContent, secondCell) <- admit 2 root1
+            STM.atomically (Runtime.guarded session (WAL.awaitDurable wal secondWSID))
+            CatalogStore.writeLifecycle fs 1 firstWSID firstContent
+            CatalogStore.writeLifecycle fs 2 secondWSID secondContent
+            value <- right (Cell.snapshot 0 "coverage")
+            Cell.install fs secondCell value
+            STM.atomically (WAL.reportReadDurable wal 2 secondWSID)
+            MVar.putMVar laterReported wal
+            MVar.takeMVar releaseEarlier
+            Cell.install fs firstCell value
+            STM.atomically (WAL.reportReadDurable wal 1 firstWSID)
+    _ <- forkFinally (fixture `Exception.catch` failSession) (MVar.putMVar fixtureDone)
+    wal <- await "later unit reported" (MVar.takeMVar laterReported)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closeDone)
+    await "coverage close freeze" (STM.atomically (Runtime.awaitClosing session))
+    (status, persisted) <- STM.atomically ((,) <$> WAL.status wal (WSID 2) <*> WAL.readPersisted wal)
+    pending <- MVar.tryReadMVar closeDone
+    check "later coverage does not pass earlier unsynchronized unit" (status == WAL.Durable && persisted == WSID 0 && isNothing pending)
+    MVar.putMVar releaseEarlier ()
+    fixtureResult <- await "earlier unit sync" (MVar.takeMVar fixtureDone)
+    either (throwIO :: SomeException -> IO ()) pure fixtureResult
+    closeResult <- await "coverage close" (MVar.takeMVar closeDone)
+    either (throwIO :: SomeException -> IO ()) pure closeResult
+    scan <- Metadata.inspectReclamation fs
+    check "contiguous coverage persisted through target" (Metadata.scanCovered scan == WSID 2)
+    recovered <- Startup.open fs walDir config pid
+    forM_ [1, 2] $ \suid -> do
+        descriptor <- maybe (fail "reopened coverage descriptor missing") pure (Catalog.retainedLookup suid (Startup.catalog recovered))
+        bound <- right (Cell.binding (Startup.databaseIdentity recovered) descriptor)
+        value <- Cell.open fs bound
+        check "coverage unit survives reopen" (Cell.snapshotBytes value == "coverage")
+
 -- Descriptor close is part of shutdown, even after the data barriers pass.
 lateDescriptorFailure :: IO ()
 lateDescriptorFailure = do
@@ -929,6 +994,52 @@ firstExtensionFailure = do
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 
+-- A failed lock close must remain visible alongside the earlier worker fault.
+failedLockCloseAfterFailure :: IO ()
+failedLockCloseAfterFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    failGate <- MVar.newEmptyMVar
+    lockClosed <- MVar.newEmptyMVar
+    releaseFailure <- MVar.newEmptyMVar
+    firstDone <- MVar.newEmptyMVar
+    secondDone <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        lockPath = FS.root FS.</> file "db.lock"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                    when (lookup handle current == Just lockPath) $ do
+                        MVar.putMVar lockClosed ()
+                        MVar.takeMVar releaseFailure
+                        fail "lock close injected after release"
+                }
+        worker = Service.Worker "root-fault" (MVar.takeMVar failGate >> fail "first extension fault")
+        extension = Runtime.Extension [worker] (pure ()) (\_ -> pure ()) (pure ())
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith tracked walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    MVar.putMVar failGate ()
+    await "injected lock close" (MVar.takeMVar lockClosed)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar firstDone)
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar secondDone)
+    MVar.putMVar releaseFailure ()
+    first <- await "first failed closer" (MVar.takeMVar firstDone)
+    second <- await "second failed closer" (MVar.takeMVar secondDone)
+    let diagnostics outcome = case outcome of
+            Left err -> "first extension fault" `isInfixOf` show err && "lock close injected after release" `isInfixOf` show err
+            Right _ -> False
+    check "both closers observe root and lock close failure" (diagnostics first && diagnostics second && show first == show second)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
 partialLaunch :: IO ()
 partialLaunch = do
     (fs, _) <- Simulated.newSimulatedFS
@@ -1022,6 +1133,59 @@ launchFailureCancellation = do
     check "cancelled opener did not return a session" (case result of Left _ -> True; _ -> False)
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
+
+-- Check both sides of scoped readiness, including cancellation before the
+-- application's action starts and a lock finalizer held during cleanup.
+scopedAcquisitionCancellation :: IO ()
+scopedAcquisitionCancellation = forM_ [False, True] $ \afterReady -> do
+    (fs, _) <- Simulated.newSimulatedFS
+    handles <- MVar.newMVar []
+    entered <- MVar.newEmptyMVar
+    gate <- MVar.newEmptyMVar
+    closeEntered <- MVar.newEmptyMVar
+    closeRelease <- MVar.newEmptyMVar
+    closeCount <- STM.newTVarIO (0 :: Int)
+    done <- MVar.newEmptyMVar
+    let file name = either error id (FS.fileName name)
+        lockPath = FS.root FS.</> file "db.lock"
+        tracked =
+            fs
+                { FS.openFile = \path mode -> do
+                    handle <- FS.openFile fs path mode
+                    MVar.modifyMVar_ handles (pure . ((handle, path) :))
+                    pure handle
+                , FS.closeFile = \handle -> do
+                    current <- MVar.readMVar handles
+                    when (lookup handle current == Just lockPath) $ do
+                        STM.atomically (STM.modifyTVar' closeCount (+ 1))
+                        MVar.putMVar closeEntered ()
+                        MVar.takeMVar closeRelease
+                    FS.closeFile fs handle
+                    MVar.modifyMVar_ handles (pure . filter ((/= handle) . fst))
+                }
+        pause = MVar.putMVar entered () >> MVar.takeMVar gate
+        pid = (unless afterReady pause) >> pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+        action _ = when afterReady pause
+    opener <- forkFinally (Runtime.withCreate tracked walDir WAL.defaultConfig pid identity action) (MVar.putMVar done)
+    await "scoped acquisition boundary" (MVar.takeMVar entered)
+    killThread opener
+    await "scoped lock finalizer" (MVar.takeMVar closeEntered)
+    contender <- try (Startup.open fs walDir WAL.defaultConfig (pure "contender")) :: IO (Either Startup.StartupError Startup.Summary)
+    pending <- MVar.tryReadMVar done
+    check "scoped cancellation retains lock through finalizer" (case contender of Left Startup.DatabaseInUse -> isNothing pending; _ -> False)
+    MVar.putMVar closeRelease ()
+    result <- await "scoped cancellation completes" (MVar.takeMVar done)
+    check "scoped action cancelled" (case result of Left _ -> True; _ -> False)
+    count <- STM.readTVarIO closeCount
+    check "scoped owner closes exactly once" (count == 1)
+    if afterReady
+        then voidStartupOpen fs
+        else Runtime.withCreate fs walDir WAL.defaultConfig (pure "after") identity (const (pure ()))
+  where
+    voidStartupOpen fs = do
+        _ <- Startup.open fs walDir WAL.defaultConfig (pure "after")
+        pure ()
 
 pendingSubmissionAtClose :: IO ()
 pendingSubmissionAtClose = do

@@ -62,6 +62,9 @@ data Running = Running !ThreadId !(STM.TMVar (Either SomeException ()))
 data WorkerFailure = WorkerFailure String SomeException deriving (Show)
 instance Exception.Exception WorkerFailure
 
+data CleanupFailure = CleanupFailure SomeException SomeException deriving (Show)
+instance Exception.Exception CleanupFailure
+
 data AbortState = AbortOpen | AbortPending | AbortSealed
 
 type OwnedStartup = IO () -> (Summary -> Service WAL -> IO ()) -> IO ()
@@ -230,7 +233,14 @@ close session = do
                                 STM.writeTVar (closeTarget session) (Just cutoff)
                             )
                             `STM.catchSTM` ignoreTerminal
-    STM.atomically (STM.readTMVar (finished session)) >>= either Exception.throwIO pure
+    outcome <- STM.atomically (STM.readTMVar (finished session))
+    case outcome of
+        Right () -> pure ()
+        Left err -> do
+            first <- STM.atomically ((Just <$> WAL.awaitFailure (sessionWAL session)) `STM.orElse` pure Nothing)
+            case first of
+                Just cause | show cause /= show err -> Exception.throwIO (CleanupFailure cause err)
+                _ -> Exception.throwIO err
   where
     ignoreTerminal :: SomeException -> STM ()
     ignoreTerminal = WAL.failExecution (sessionWAL session)

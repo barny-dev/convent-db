@@ -68,6 +68,29 @@ main = do
     check "short record" (Codec.decodeRecord (ByteString.take 27 record) == Left Codec.InvalidRecord)
     check "empty content" (Codec.encodeRecord w 0 "" == Left Codec.InvalidLength)
     check "filename" (Codec.parseFilename (Codec.filename 42) == Just 42 && isNothing (Codec.parseFilename "000000000000002A.wal"))
+    candidateQueue <- Queue.new 2 4 (WSID 0)
+    candidateEntered <- MVar.newEmptyMVar
+    candidateRelease <- MVar.newEmptyMVar
+    candidateDone <- MVar.newEmptyMVar
+    candidateHook <- STM.newTVarIO False
+    _ <-
+        forkFinally
+            ( Queue.submitWithCandidateHook
+                candidateQueue
+                1
+                (const "\x01")
+                (const (STM.writeTVar candidateHook True))
+                (MVar.putMVar candidateEntered () >> MVar.takeMVar candidateRelease)
+            )
+            (MVar.putMVar candidateDone)
+    entered <- Timeout.timeout 5000000 (MVar.takeMVar candidateEntered)
+    check "candidate selected before freeze" (entered == Just ())
+    frozen <- STM.atomically (Queue.closeAdmissions candidateQueue >> Queue.readAdmission candidateQueue)
+    MVar.putMVar candidateRelease ()
+    candidateResult <- Timeout.timeout 5000000 (MVar.takeMVar candidateDone)
+    candidateAssigned <- STM.atomically (Queue.readAdmission candidateQueue)
+    hookRan <- STM.readTVarIO candidateHook
+    check "freeze wins candidate recheck without assignment or hook" (frozen == WSID 0 && candidateAssigned == WSID 0 && not hookRan && case candidateResult of Just (Right Queue.Closed) -> True; _ -> False)
     queue <- Queue.new 1 4 (WSID 0)
     submitted <- STM.newTVarIO (WSID 0)
     first <- Queue.submit queue 4 (const "\x01") (STM.writeTVar submitted)
