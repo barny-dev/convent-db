@@ -28,6 +28,7 @@ module ConventDB.WAL
     , awaitReclaimed
     , requestPersist
     , awaitFailure
+    , failExecution
     , requestStop
     , awaitStopped
     ) where
@@ -171,13 +172,7 @@ supervise wal worker = Worker (Service.workerName worker) $ do
     case outcome of
         Right () -> pure ()
         Left e -> do
-            STM.atomically $ do
-                current <- STM.readTVar (failure wal)
-                case current of
-                    Nothing -> STM.writeTVar (failure wal) (Just e)
-                    Just _ -> pure ()
-                Queue.stop (staging wal) (show (e :: SomeException))
-                STM.writeTVar (stopping wal) True
+            STM.atomically (failExecution wal e)
             Exception.throwIO e
 
 checkFailure :: WAL -> STM ()
@@ -185,6 +180,17 @@ checkFailure wal = STM.readTVar (failure wal) >>= (`for_` STM.throwSTM)
 
 awaitFailure :: WAL -> STM SomeException
 awaitFailure wal = STM.readTVar (failure wal) >>= maybe STM.retry pure
+
+-- | Latch the first terminal cause and wake WAL waiters before teardown.
+failExecution :: WAL -> SomeException -> STM ()
+failExecution wal err = do
+    current <- STM.readTVar (failure wal)
+    let cause = maybe err id current
+    case current of
+        Nothing -> STM.writeTVar (failure wal) (Just cause)
+        Just _ -> pure ()
+    Queue.stop (staging wal) (show cause)
+    STM.writeTVar (stopping wal) True
 
 submit :: WAL -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> IO Queue.SubmitResult
 submit wal suid build hook = Queue.submit (staging wal) suid build (\wsid -> checkFailure wal >> hook wsid)
@@ -240,12 +246,7 @@ acquireRange wal suid lower upper = Exception.mask $ \restore -> do
                 case Exception.fromException e :: Maybe Exception.SomeAsyncException of
                     Just _ -> pure ()
                     Nothing -> do
-                        current <- STM.readTVar (failure wal)
-                        case current of
-                            Nothing -> STM.writeTVar (failure wal) (Just e)
-                            Just _ -> pure ()
-                        Queue.stop (staging wal) (show (e :: SomeException))
-                        STM.writeTVar (stopping wal) True
+                        failExecution wal e
             Exception.throwIO e
   where
     readSource (Queue.MemorySource entry) = pure entry

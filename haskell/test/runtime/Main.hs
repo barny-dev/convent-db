@@ -23,7 +23,7 @@ import ConventDB.Storage.Content qualified as Content
 import ConventDB.WAL qualified as WAL
 import ConventDB.WSID (WSID (WSID))
 import Data.ByteString qualified as ByteString
-import Data.List (isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (isJust, isNothing)
 import Data.Word (Word64)
 import System.Directory qualified as Directory
@@ -249,6 +249,7 @@ tests = do
     retrievalFailure
     extensionDrain
     heldUserOnFailure
+    firstExtensionFailure
     partialLaunch
     pendingSubmissionAtClose
     linuxProcesses
@@ -813,8 +814,12 @@ retrievalFailure = do
     caller <- await "failed retrieval" (MVar.takeMVar callerDone)
     wasHit <- STM.readTVarIO hit
     check "retrieval fault reached caller" (wasHit && case caller of Left _ -> True; _ -> False)
+    observed <- try (STM.atomically (Runtime.readSummary session)) :: IO (Either SomeException Startup.Summary)
     result <- await "retrieval failure cleanup" (try (Runtime.close session) :: IO (Either SomeException ()))
-    check "retrieval failure terminates session" (case result of Left _ -> True; _ -> False)
+    let isRetrievalFailure outcome = case outcome of
+            Left err -> "injected WAL retrieval failure" `isInfixOf` show err
+            Right _ -> False
+    check "retrieval failure remains the terminal cause" (isRetrievalFailure observed && isRetrievalFailure result)
     recovered <- Startup.open fs walDir WAL.defaultConfig pid
     check "retrieval failure preserves durable WAL" (Startup.persisted recovered == WSID 1)
 
@@ -878,6 +883,47 @@ heldUserOnFailure = do
     either (throwIO :: SomeException -> IO ()) pure userResult
     result <- await "failure joins users" (try (Runtime.close session) :: IO (Either SomeException ()))
     check "failure propagates after user exit" (case result of Left _ -> True; _ -> False)
+    _ <- Startup.open fs walDir WAL.defaultConfig pid
+    pure ()
+
+-- An extension failure remains the terminal cause while a sibling is being
+-- cancelled and held in its finalizer.
+firstExtensionFailure :: IO ()
+firstExtensionFailure = do
+    (fs, _) <- Simulated.newSimulatedFS
+    failGate <- MVar.newEmptyMVar
+    workerReady <- MVar.newEmptyMVar
+    finalizerEntered <- MVar.newEmptyMVar
+    finalizerRelease <- MVar.newEmptyMVar
+    never <- MVar.newEmptyMVar
+    let failed = Service.Worker "first-failure" (MVar.takeMVar failGate >> fail "extension root cause")
+        held = Service.Worker "held-sibling" $
+            (MVar.putMVar workerReady () >> MVar.takeMVar never)
+                `Exception.finally` (MVar.putMVar finalizerEntered () >> MVar.takeMVar finalizerRelease)
+        extension = Runtime.Extension [failed, held] (pure ()) (\_ -> pure ()) (pure ())
+        pid = pure "123"
+        identity = pure (ByteString.pack [0 .. 15])
+    session <- Runtime.createWith fs walDir WAL.defaultConfig pid identity (\_ _ -> pure [extension])
+    await "sibling ready" (MVar.takeMVar workerReady)
+    MVar.putMVar failGate ()
+    await "sibling finalizer" (MVar.takeMVar finalizerEntered)
+    observed <- try (STM.atomically (Runtime.readSummary session)) :: IO (Either SomeException Startup.Summary)
+    check "first failure remains visible while sibling finalizes" $
+        case observed of
+            Left err -> "extension root cause" `isInfixOf` show err
+            Right _ -> False
+    contested <- try (Startup.open fs walDir WAL.defaultConfig pid) :: IO (Either Startup.StartupError Startup.Summary)
+    check "failure teardown retains ownership" (case contested of Left Startup.DatabaseInUse -> True; _ -> False)
+    closer <- MVar.newEmptyMVar
+    _ <- forkFinally (Runtime.close session) (MVar.putMVar closer)
+    pending <- MVar.tryReadMVar closer
+    check "close waits for sibling finalizer" (isNothing pending)
+    MVar.putMVar finalizerRelease ()
+    result <- await "first failure close" (MVar.takeMVar closer)
+    check "close preserves first failure" $
+        case result of
+            Left err -> "extension root cause" `isInfixOf` show err
+            Right _ -> False
     _ <- Startup.open fs walDir WAL.defaultConfig pid
     pure ()
 

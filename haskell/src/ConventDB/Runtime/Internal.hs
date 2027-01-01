@@ -42,7 +42,6 @@ data Session = Session
     , sessionWAL :: !WAL
     , closeTarget :: !(TVar (Maybe WSID))
     , users :: !(TVar Int)
-    , terminal :: !(STM.TMVar SomeException)
     , finished :: !(STM.TMVar (Either SomeException ()))
     , extensions :: ![Extension]
     }
@@ -113,12 +112,11 @@ runOwned :: STM.TMVar (Either SomeException Session) -> STM.TMVar (Either SomeEx
 runOwned ready done makeExtensions afterLaunch summary service = Exception.mask $ \restore -> do
     target <- STM.newTVarIO Nothing
     active <- STM.newTVarIO 0
-    failed <- STM.newEmptyTMVarIO
     stopping <- STM.newTVarIO False
     started <- IORef.newIORef []
     let wal = Service.handle service
     extra <- restore (makeExtensions summary wal)
-    let session = Session summary wal target active failed done extra
+    let session = Session summary wal target active done extra
         cancelStarted = do
             workers <- IORef.readIORef started
             forM_ workers $ \(Running tid _) -> killThread tid
@@ -131,8 +129,8 @@ runOwned ready done makeExtensions afterLaunch summary service = Exception.mask 
                 STM.atomically $ do
                     expected <- STM.readTVar stopping
                     case result of
-                        Left err -> void (STM.tryPutTMVar failed (Exception.toException (WorkerFailure (Service.workerName worker) err)))
-                        Right () -> unless expected $ void (STM.tryPutTMVar failed (Exception.toException (userError ("worker exited: " ++ Service.workerName worker))))
+                        Left err -> WAL.failExecution wal (Exception.toException (WorkerFailure (Service.workerName worker) err))
+                        Right () -> unless expected $ WAL.failExecution wal (Exception.toException (userError ("worker exited: " ++ Service.workerName worker)))
                     STM.putTMVar joined result
             IORef.modifyIORef' started (Running tid joined :)
         execute = do
@@ -164,19 +162,20 @@ runOwned ready done makeExtensions afterLaunch summary service = Exception.mask 
                 restore (afterLaunch index)
             restore execute
         )
-        `Exception.onException` cancelStarted
+        `Exception.catch` \err -> do
+            STM.atomically (WAL.failExecution wal err)
+            cancelStarted
+            Exception.throwIO (err :: SomeException)
 
 checkTerminal :: Session -> STM ()
 checkTerminal session = do
-    failed <- STM.tryReadTMVar (terminal session)
-    maybe (pure ()) STM.throwSTM failed
     (WAL.awaitFailure (sessionWAL session) >>= STM.throwSTM) `STM.orElse` pure ()
 
 guarded :: Session -> STM a -> STM a
 guarded session action = checkTerminal session >> action
 
 failExecution :: Session -> SomeException -> STM ()
-failExecution session err = void (STM.tryPutTMVar (terminal session) err)
+failExecution session err = WAL.failExecution (sessionWAL session) err
 
 awaitClosing :: Session -> STM ()
 awaitClosing session = STM.readTVar (closeTarget session) >>= STM.check . isJust
@@ -204,7 +203,7 @@ close session = do
     STM.atomically (STM.readTMVar (finished session)) >>= either Exception.throwIO pure
   where
     ignoreTerminal :: SomeException -> STM ()
-    ignoreTerminal err = void (STM.tryPutTMVar (terminal session) err)
+    ignoreTerminal err = WAL.failExecution (sessionWAL session) err
 
 readSummary :: Session -> STM Summary
 readSummary session = do
@@ -220,6 +219,8 @@ readSummary session = do
         Just _ -> STM.throwSTM (userError "database is closing")
 
 -- Protected users may complete work after freeze. New users cannot enter.
+-- WAL access must not escape this scope; blocking users must observe terminal
+-- failure so that failed teardown can wait for them before releasing ownership.
 withUse :: Session -> (Summary -> WAL -> IO a) -> IO a
 withUse session action = Exception.mask $ \restore -> do
     STM.atomically $ do
@@ -233,6 +234,8 @@ withUse session action = Exception.mask $ \restore -> do
 
 -- The successful submission is owned through local installation. A failure
 -- after submission is terminal, never converted into an ordinary rejection.
+-- The caller must register any remaining durable obligation before releasing
+-- ownership of the successful submission.
 handoff :: Session -> Word64 -> (WSID -> ByteString) -> (WSID -> STM ()) -> (WSID -> IO ()) -> IO WAL.SubmitResult
 handoff session suid build hook install = Exception.mask $ \restore -> do
     result <- WAL.submit (sessionWAL session) suid build (\wsid -> checkTerminal session >> hook wsid)
@@ -241,7 +244,7 @@ handoff session suid build hook install = Exception.mask $ \restore -> do
             installed <- Exception.try (restore (install wsid))
             case installed of
                 Left err -> do
-                    STM.atomically (void (STM.tryPutTMVar (terminal session) err))
+                    STM.atomically (failExecution session err)
                     Exception.throwIO (err :: SomeException)
                 Right () -> pure result
         _ -> pure result
